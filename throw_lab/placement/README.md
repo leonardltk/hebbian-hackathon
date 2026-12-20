@@ -1,6 +1,8 @@
 # Camera-guided pick-and-drop
 
-The standalone app uses RUA for arm feedback and motion and GPT-6.3 Astra for task decisions.
+The standalone app uses RUA for arm feedback and motion.
+By default, GPT-6.3 Astra assesses the scene, selects an eligible pill and estimates its orientation in one direct API request per attempt.
+The app can stop before this request if the local checks fail.
 The bench launcher runs supervised physical cycles.
 The simulator runs a single placement on a private MuJoCo plant.
 Neither mode needs a Codex session.
@@ -32,9 +34,9 @@ swiftc -module-cache-path "$PWD/.local/swift-module-cache" -O \
    Remain at the local stop throughout continuous operation.
 2. Open `Pick and Drop.command` in the project root.
    Check the robot label, arm and adapter in Terminal.
-3. Enter `START` and press Return.
-   Terminal displays both camera names after discovery.
-   The app waits for fresh RUA Cloud observations and sends the workspace crop and wrist view to Astra.
+3. Check the camera names and the full workspace image from the read-only preflight.
+   Check that the actual workspace and the reference image show clear paths.
+   Enter `START` and press Return to authorize this workspace for continuous operation.
 4. If the app prompts for `UPRIGHT`, check that the raised return path is clear and the arm has support when power turns off there.
    Enter `UPRIGHT` and press Return only if both conditions hold.
    Press Return without typing to leave motion locked.
@@ -42,14 +44,27 @@ swiftc -module-cache-path "$PWD/.local/swift-module-cache" -O \
 The upright reset uses the five measured joint angles from the selected reference.
 The reference tool height is about 527 mm in the arm base frame.
 If the arm already matches the reference, the app skips the move.
-RUA measurements and Astra's camera review must confirm the upright pose before the survey.
+The app checks fresh RUA pose and jaw measurements before and after a reset.
 RUA saves the pose at enable for its normal return.
 The reset leaves that saved pose unchanged.
 
-After a verified placement and normal return, the app waits for Astra to confirm another pill on the purple plate.
+The app looks for one complete, stable capsule in two fresh workspace views.
+It compares the full view with the approved start image before handoff and again before it enables the arm or uses an existing hold.
+The reference stays fixed across cycles.
+If the plate is empty or ambiguous, the app waits five seconds and checks again locally.
+Idle waiting makes no Astra requests and submits no placement jobs.
+The physical detector still requires one isolated pill on the plate.
+Multi-pill selection has only been tested in simulation.
+The workspace change check cannot identify people or detect an obstruction hidden from the camera.
+Stay at the stop throughout the run.
+
+At grasp selection, Astra receives the workspace crop and wrist views.
+The app rejects contradictions, a changed pill, an uncertain axis or a missing answer.
+It independently checks alignment, lift, retention, cup movement, descent and stable evidence of a new arrival.
 The cup can already contain pills.
-Each wait decision starts a five-second pause before the next observation and API request.
-The app can start another cycle automatically.
+The next cycle requires a confirmed landing, a normal return and matching disabled feedback.
+An unresolved fault ends automatic operation.
+The existing multi-call mode remains available with `./Pick\ and\ Drop.command --driver astra`.
 
 To exit the app, press Control-C in Terminal.
 An accepted RUA job can continue after the app disconnects.
@@ -68,8 +83,8 @@ Keep the run ID when investigating a lost reply.
   The app waits for advancing RUA timestamps and a matched wrist observation without an overall deadline.
   If the job waiter disconnects, the app checks the accepted job by ID.
 - `feedback_reconciled` records successful observation recovery.
-  During an active task, Astra reviews fresh wrist and secondary images before the app can continue.
-  An initial read can recover before the first Astra call.
+  The one-call mode stops on an active feedback gap.
+  The multi-call mode can request another Astra review of recovered observations.
 - `Motion locked` requires operator review.
   The app never repeats an accepted command because of a missing reply.
   A changed session, a controller stop or an unknown outcome prevents automatic continuation.
@@ -122,6 +137,7 @@ The simulation measures cycle time separately from the offline replay.
    Stop if the target keeps moving.
 5. Open the jaws from a stationary pose, confirm separation, and withdraw.
    Check three observations over at least 150 ms for a settled landing.
+   Require a further 1 mm of measured radial clearance inside the simulated rim to account for observed image error.
    The simulator separately checks bottom contact, clearance and speed below 25 mm/s.
 6. Record the signed landing error in arm-base coordinates.
    Only a verified miss with a stationary target and an observed descent through the clearance plane can update the next aim.
@@ -148,7 +164,8 @@ The application sends simulated views and task context to OpenAI.
 Use `--driver astra-grasp` for at most one Astra request per placement.
 The application locates the cup and pill locally.
 If acquisition fails, the application tries one fresh observation before it stops.
-It makes no request without an eligible candidate.
+The simulation can send a visible fragment to test abstention.
+The local detector always vetoes a partial silhouette before motion.
 
 ```sh
 .venv/bin/python -m throw_lab.placement simulate --driver astra-grasp \
@@ -156,14 +173,14 @@ It makes no request without an eligible candidate.
 ```
 
 Astra receives the overhead image and candidate centers.
-For a single candidate, it also receives an enlarged crop of the same exposure.
+It also receives an enlarged crop of the same exposure that includes all candidate centers.
 The application withholds its measured angle and world heading.
 Astra selects a candidate and reports its image axis, or stops the attempt.
 Before motion, the application checks the axis and looks for the same pill in a new exposure.
 It checks the lift, retention, target movement and landing locally.
 A failed review stops the attempt without a second request.
 
-To compare the two Astra drivers, run the nine fixed cases in separate directories.
+To compare the two Astra drivers, run the fixed cases in separate directories.
 The full driver (`astra`) requests a decision at each task and can make extra calls after a reobservation or target movement.
 Both commands use a private MuJoCo simulator.
 
@@ -174,8 +191,33 @@ Both commands use a private MuJoCo simulator.
     --output artifacts/placement-checks-astra-01
 ```
 
-Compare `calls`, `inference_s`, `through_shutdown_s`, `outcome` and `contained` for each case in `summary.json`.
+Compare `requests`, `inference_s`, `through_shutdown_s`, `outcome` and `contained` for each case in `summary.json`.
 A passing check can mean that the arm correctly stopped before release.
+
+### Compare selection policies
+
+Use a fresh directory for each command.
+The screen uses a stationary MuJoCo scene with no RUA jobs.
+It compares local, combined, fixed split and adaptive policies on the same initial images.
+The split and adaptive policies are available only in simulation benchmarks.
+For a second request they use a fresh image from a simulated wrist camera and project its angle into overhead coordinates.
+The screen shares only byte-identical requests.
+It records logical calls, actual requests and the measured API time charged to each policy.
+Read the ranking before choosing the Astra policy for the physics runs.
+
+```sh
+.venv/bin/python -m throw_lab.placement.selection_screen --output artifacts/selection-screen-01
+.venv/bin/python -m throw_lab.placement.benchmark run --output-root artifacts/selection-physics-01 \
+  --drivers local,astra-grasp --cases nominal,rotated,multiple,clustered,distractors,occluded
+.venv/bin/python -m throw_lab.placement.selection_report artifacts/selection-physics-01 \
+  --output artifacts/selection-report-01
+.venv/bin/python -m throw_lab.placement.continuous_sim --output artifacts/continuous-test-01
+```
+
+The physics runs use a frozen source copy, separate private servers and fresh inference.
+The report includes all elapsed attempt times through shutdown, including failures and stops.
+The continuous test uses fresh plants for successive arrivals and verifies a normal return after each placement.
+It does not test a persistent server or accumulating cup contents.
 
 ## Optional Astra adviser
 
@@ -203,8 +245,9 @@ The offline tests use fake responses and cannot establish live model quality or 
 ```
 
 The fixed checks cover the nominal scene, a rotated pill, cup movement before and after commitment, a dislodged pill, a lost SDK reply, stale feedback, and a miss followed by a separate corrected placement.
+They also cover two separated pills, three clustered pills, movement during inference, an off-plate distractor and partial occlusion.
 Each starts a fresh simulator.
-Only the last case imports the preceding miss correction.
+Only the corrected case imports the preceding miss correction.
 The evaluator repeats the same external perturbation and checks whether the measured crossing error decreases.
 It reports containment separately.
 These checks do not estimate a success rate.
@@ -229,6 +272,7 @@ The application stores image measurements separately from tool coordinates and n
 
 The modeled pill is 26 mm long, 13 mm wide, and 3 g.
 It starts on a fixed 64 mm plate that is 12 mm high.
+The three-pill case uses a 130 mm plate at the same height.
 The cup has a 90 mm inside diameter, an 80 mm rim height and translucent walls to let the side cameras see the landing.
 Four calibrated fixed cameras render synchronized views of the scene.
 The free pill interacts with rigid finger meshes throughout the run.

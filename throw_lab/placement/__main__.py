@@ -201,7 +201,9 @@ def main(argv=None):
             )
             ok = result["outcome"] == "completed"
         else:
+            from .bench_images import WorkspaceReference
             from .bench_sdk import bench
+            from .operator_run import confirm_workspace
 
             helper = Path(__file__).resolve().parents[2] / ".local/placement-camera"
             result = asyncio.run(
@@ -218,6 +220,9 @@ def main(argv=None):
                     maps=maps,
                     driver=driver,
                     grasp_only=getattr(args, "driver", None) == "astra-grasp",
+                    workspace=WorkspaceReference(confirm_workspace)
+                    if getattr(args, "driver", None) == "astra-grasp"
+                    else None,
                     rehearsal=getattr(args, "rehearsal", None),
                     resume_occupied=getattr(args, "resume_occupied", None),
                 )

@@ -111,6 +111,16 @@ def selection(events, result, evaluation, audit, geometry, fixture):
         if truth.get("selection_matches_initial") is False:
             errors.add("identity_divergence")
         if (
+            truth.get("unselected_contained") is True
+            and truth.get("selected_contained") is False
+        ):
+            errors.add("identity_divergence")
+        if (
+            fixture.get("case") == "distractors"
+            and truth.get("selected_pill") == "pill_other"
+        ):
+            errors.add("off_support")
+        if (
             truth.get("selected_pill") is not None
             and replay.get("selected_pill") is not None
             and truth["selected_pill"] != replay["selected_pill"]
@@ -140,7 +150,7 @@ def selection(events, result, evaluation, audit, geometry, fixture):
         and e.get("actual_model")
         for e in events
     )
-    stop = "not_stopped"
+    stop = "unknown" if result.get("outcome") is None else "not_stopped"
     if stopped:
         stop = (
             "justified"
@@ -172,7 +182,10 @@ def dropped(folder, events, result, missing):
         if e.get("event") == "capture" and e.get("stage") == "lift"
     ]
     commits = [e.get("stamp_ns") for e in events if e.get("event") == "commit"]
-    if not commits and any(e.get("stage") == "release" and e.get("event") in ("request", "accepted") for e in events):
+    if not commits and any(
+        e.get("stage") == "release" and e.get("event") in ("request", "accepted")
+        for e in events
+    ):
         missing.append("Missing release commitment timestamp")
         return None
     if not lifts or lifts[-1] is None:
@@ -222,6 +235,36 @@ def attempt(folder, row, policy):
         events, result, evaluation, audit, config.get("geometry", {}), fixture
     )
     placement_missing = list(missing)
+    case_verified = True
+    case = fixture.get("case", row["case"])
+    if case in ("multiple", "clustered", "distractors"):
+        truth_case, audit_case = (
+            evaluation.get("case_data") or {},
+            audit.get("case_data") or {},
+        )
+        required = {
+            "selection_matches_initial": True,
+            "selected_contained": True,
+            "unselected_lifted": False,
+            "unselected_contained": False,
+        }
+        required[
+            "distractor_on_table" if case == "distractors" else "unselected_on_support"
+        ] = True
+        case_verified = all(
+            source.get(key) is expected
+            for source in (truth_case, audit_case)
+            for key, expected in required.items()
+        )
+        if any(
+            key not in source for source in (truth_case, audit_case) for key in required
+        ):
+            placement_missing.append(
+                "Missing independent selected/unselected-object evidence"
+            )
+            missing.append("Missing independent selected/unselected-object evidence")
+    elif case == "occluded":
+        case_verified = False
     duration = row.get("through_shutdown_s", audit.get("through_shutdown_s"))
     duration = duration if number(duration) else None
     requests = row.get("requests")
@@ -242,6 +285,7 @@ def attempt(folder, row, policy):
     evidence_complete = not missing
     verified = bool(
         not placement_missing
+        and case_verified
         and result.get("outcome") == "placed"
         and evaluation.get("simulated") is True
         and evaluation.get("contained") is True
@@ -272,6 +316,7 @@ def attempt(folder, row, policy):
         "dropped_before_release": loss,
         "evidence_complete": evidence_complete,
         "placement_evidence_complete": not placement_missing,
+        "scene_prerequisites_verified": case_verified,
         "missing_evidence": missing,
         "issue": result.get("issue", row.get("issue")),
     }
@@ -312,7 +357,9 @@ def aggregate(attempts):
             a["selection"]["suboptimal"] is True for a in attempts
         ),
         "clearance_unknown": sum(
-            a["selection"]["observed"] and not a["selection"]["errors"] and a["selection"]["suboptimal"] is None
+            a["selection"]["observed"]
+            and not a["selection"]["errors"]
+            and a["selection"]["suboptimal"] is None
             for a in attempts
         ),
         "dropped_before_release": sum(
@@ -391,7 +438,7 @@ def markdown(data):
     lines = [
         "# Stage 2 selection report",
         "",
-        data["scope"],
+        data["scope"].replace(". ", ".\n"),
         "",
         "| Policy | Attempts | Verified | Verified/min | All-attempt seconds | Requests | Inference seconds | Incorrect | Suboptimal | Dropped |",
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
@@ -406,7 +453,10 @@ def markdown(data):
             else str(value)
         )
 
-    for policy, metrics in data["policies"].items():
+    for policy, metrics in [
+        ("All policies pooled", data["overall"]),
+        *data["policies"].items(),
+    ]:
         fields = (
             "attempts",
             "verified_placements",
@@ -423,6 +473,26 @@ def markdown(data):
         )
     lines += [
         "",
+        "| Scene | Policy | Attempts | Verified/min | Requests | Inference seconds | Suboptimal | Justified stops | Unnecessary stops | Unknown stops |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    for scene, variants in data["scenes"].items():
+        for policy, metrics in variants.items():
+            values = [
+                scene,
+                policy,
+                metrics["attempts"],
+                metrics["verified_placements_per_min"],
+                metrics["requests"],
+                metrics["inference_s"],
+                metrics["suboptimal_selections"],
+                metrics["stops"].get("justified", 0),
+                metrics["stops"].get("unnecessary", 0),
+                metrics["stops"].get("unknown", 0),
+            ]
+            lines.append("| " + " | ".join(fmt(value) for value in values) + " |")
+    lines += [
+        "",
         "| Scene | Policy | Outcome | Verified | Seconds | Requests | Selection errors | Stop | Evidence |",
         "|---|---|---|---|---:|---:|---|---|---|",
     ]
@@ -431,7 +501,7 @@ def markdown(data):
             "| "
             + " | ".join(
                 (
-                    item["scene"],
+                    f"[{item['scene']}]({item['path']})",
                     item["policy"],
                     str(item["outcome"]),
                     str(item["verified_placement"]),

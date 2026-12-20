@@ -14,6 +14,7 @@ from uuid import uuid4
 from dotenv import dotenv_values
 
 from .bench_evidence import BENCH_MODEL
+from .bench_images import WorkspaceReference
 from .bench_sdk import bench
 from .continuous import next_cycle
 from .react import AstraLoop
@@ -22,6 +23,22 @@ from .station import Registrations, Station
 ROOT = Path(__file__).resolve().parents[2]
 RUNS = ROOT / "artifacts/trials/placement-01/standalone"
 CONFIG = ROOT / ".local/placement-bench.json"
+
+
+async def confirm_workspace(file):
+    """Authorize one reference for this supervised application run."""
+    if not sys.stdin.isatty():
+        return False
+    print("\n  Check the full camera view and the actual workspace.")
+    print("  Reference image", file)
+    print("  Keep the reset, survey, pickup, carry and return paths clear.")
+    print("  Stay at the stop. The app can start the next cycle automatically.")
+    print(
+        "  Type START to authorize this view, or Return to cancel  › ",
+        end="",
+        flush=True,
+    )
+    return await read_confirmation("START")
 
 
 async def confirm_raised(tool_m):
@@ -40,6 +57,10 @@ async def confirm_raised(tool_m):
         end="",
         flush=True,
     )
+    return await read_confirmation("UPRIGHT")
+
+
+async def read_confirmation(expected):
     loop = asyncio.get_running_loop()
     answer = loop.create_future()
 
@@ -49,7 +70,7 @@ async def confirm_raised(tool_m):
 
     loop.add_reader(sys.stdin.fileno(), read_line)
     try:
-        return await answer == "UPRIGHT"
+        return await answer == expected
     finally:
         loop.remove_reader(sys.stdin.fileno())
 
@@ -282,7 +303,10 @@ def run_station(*, grasp_only=True):
     )
     print("  for the upright reset, descent, pickup, carry and RUA's normal return.")
     print("  If RUA reports an upright return, the app will ask about support first.")
-    if (
+    workspace = WorkspaceReference(confirm_workspace) if grasp_only else None
+    if grasp_only:
+        print("  Opening the read-only preview for startup authorization.")
+    elif (
         input(
             "\n  Type START for continuous operation, or press Return to cancel  › "
         ).strip()
@@ -317,6 +341,7 @@ def run_station(*, grasp_only=True):
                 previous_return=previous_return,
                 upright_reference=RUNS / config["upright_reference"],
                 confirm_raised=confirm_raised,
+                workspace=workspace,
             )
         )
         print("\n  Outcome  ", result["outcome"].replace("_", " "))

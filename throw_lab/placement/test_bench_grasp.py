@@ -13,7 +13,7 @@ from ..trials.vision import Unobserved
 from .__main__ import parse
 from .bench import BenchPlacement
 from .bench_evidence import BENCH_MODEL
-from .bench_images import Support, workspace_pill
+from .bench_images import Support, WorkspaceReference, workspace_pill
 from .bench_sdk import BenchSession, bench
 from .bench_vision import Detection, ImageCandidate
 from .continuous import wait_for_pill
@@ -30,6 +30,37 @@ def observed(item):
 
 
 class AutonomousChecks(unittest.IsolatedAsyncioTestCase):
+    async def test_full_view_interlock_blocks_a_change_away_from_the_plate(self):
+        approval = AsyncMock(return_value=True)
+        guard = WorkspaceReference(approval)
+        plate = Support((1240, 750), (200.0, 200.0), 30000)
+        empty = np.full((1080, 1920, 3), [175, 119, 170], dtype=np.uint8)
+        self.assertFalse(guard.unchanged(empty, plate))
+        await guard.authorize(empty, ("station", "work-area"), Path("initial.jpg"))
+        ready = empty.copy()
+        y, x = np.ogrid[:1080, :1920]
+        ready[((x - 1240) / 38) ** 2 + ((y - 750) / 18) ** 2 <= 1] = [128, 86, 110]
+        self.assertIsNotNone(workspace_pill(ready, plate))
+        self.assertTrue(guard.unchanged(ready, plate))
+        blocked = ready.copy()
+        blocked[180:680, 450:590] = [220, 155, 112]
+        self.assertIsNotNone(workspace_pill(blocked, plate))
+        self.assertFalse(guard.unchanged(blocked, plate))
+        await guard.authorize(blocked, ("station", "work-area"), Path("second.jpg"))
+        self.assertFalse(guard.unchanged(blocked, plate))
+        self.assertTrue(guard.unchanged(ready, plate))
+        approval.assert_awaited_once()
+        with self.assertRaises(Unobserved):
+            await guard.authorize(ready, ("station", "other"), Path("other.jpg"))
+
+    async def test_cancelled_start_does_not_save_a_workspace_reference(self):
+        guard = WorkspaceReference(AsyncMock(return_value=False))
+        with self.assertRaises(Unobserved):
+            await guard.authorize(
+                np.zeros((1, 1, 3)), ("station", "camera"), Path("initial.jpg")
+            )
+        self.assertIsNone(guard.reference)
+
     def test_bench_switch_is_explicit_and_supervised(self):
         args = [
             "bench",
@@ -59,6 +90,7 @@ class AutonomousChecks(unittest.IsolatedAsyncioTestCase):
             "supervised": True,
             "driver": AstraLoop(BENCH_MODEL, client=FakeClient()),
             "grasp_only": True,
+            "workspace": WorkspaceReference(AsyncMock()),
         }
         with (
             patch("throw_lab.placement.bench_sdk.RuaClient") as client,
@@ -70,6 +102,8 @@ class AutonomousChecks(unittest.IsolatedAsyncioTestCase):
                 {"execute": False},
                 {"supervised": False},
                 {"driver": None},
+                {"workspace": None},
+                {"watch_plate": True, "previous_return": {"kind": "low"}},
             ):
                 with self.subTest(keys=list(extra)), self.assertRaises(ValueError):
                     await bench(**(params | extra))
@@ -163,6 +197,7 @@ class AutonomousChecks(unittest.IsolatedAsyncioTestCase):
             "last_observed_mode": "disabled",
             "pick_verified": True,
             "release_verified": True,
+            "landing_verified": True,
             "jobs": 13,
             "verified_jobs": 13,
             "secondary_assessments": 1,
@@ -186,6 +221,7 @@ class AutonomousChecks(unittest.IsolatedAsyncioTestCase):
             "last_observed_mode": "holding",
             "pick_verified": False,
             "release_verified": False,
+            "landing_verified": False,
             "verified_jobs": 12,
             "secondary_assessments": 0,
             "reviews": 2,

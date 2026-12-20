@@ -124,6 +124,7 @@ class Placement(DecisionLoop):
         self.checks = SimpleDecisions(c.rig.geometry)
         self.see = Perception(c.rig.calibration, c.rig.geometry)
         self.tools = TaskTools(driver, self.log, simulation=True)
+        self.request_start = getattr(driver, "requests", 0)
         self.tools.grasp_only = grasp_only
         self.grasp_only = grasp_only
         self.full_driver = driver is not None and not grasp_only
@@ -449,12 +450,18 @@ class Placement(DecisionLoop):
 
     def sample(self, frame, *, near=None, aligned=None, retained=False):
         with self.log.timed(self.ctrl.stage, "verification"):
+            if aligned is not None and near is None and self.ctrl.stage == "lower":
+                near = (
+                    *aligned,
+                    self.rig.geometry.support_z + self.rig.geometry.radius,
+                )
             pill = self.see.spatial(frame, near=near)
             cup = self.see.target(frame)
             self.log.event(
                 self.ctrl.stage,
                 "objects",
                 stamp_ns=frame.stamp_ns,
+                support_prior_m=near,
                 pill_m=pill,
                 cup_m=cup,
                 tool_m=self.ctrl.tool,
@@ -769,6 +776,8 @@ class Placement(DecisionLoop):
         return self.log.finish(
             outcome=outcome,
             final_stage=self.ctrl.stage,
+            model_requests=getattr(self.tools.driver, "requests", 0)
+            - self.request_start,
             issue=issue,
             pick_verified=self.picked,
             committed_target_m=self.committed,

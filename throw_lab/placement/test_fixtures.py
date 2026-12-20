@@ -10,10 +10,13 @@ import mujoco as mj
 import numpy as np
 
 from ..trials.verify import lines
+from ..trials.vision import Camera
 from .audit import check_cycles, check_jobs
+from .perception import project
 from .render import fixture
 from .sensors import TaskGeometry
 from .simulation import MOUNT, Supported, Trial
+from .wrist_camera import MOUNT_POSITION, axis_to_overhead, calibration, metadata
 
 
 class FixtureTests(unittest.TestCase):
@@ -21,7 +24,9 @@ class FixtureTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         log = Trial(Path(temporary.name) / "trial", case)
-        geo = TaskGeometry()
+        geo = (
+            TaskGeometry(plate_radius=0.065) if case == "clustered" else TaskGeometry()
+        )
         plant = Supported(
             fixture(
                 geo,
@@ -29,6 +34,7 @@ class FixtureTests(unittest.TestCase):
                 multiple=case == "multiple",
                 distractors=case == "distractors",
                 occluded=case == "occluded",
+                clustered=case == "clustered",
             ),
             log,
         )
@@ -37,7 +43,7 @@ class FixtureTests(unittest.TestCase):
         plant.data.qpos[:6] = (*MOUNT.observe, MOUNT.release)
         plant.data.ctrl[:] = plant.data.qpos[:6]
         plant.data.mocap_pos[0] = [0.355, 0.078, 0]
-        for i in range(2 if case in ("multiple", "distractors") else 1):
+        for i in range(log.pill_count):
             offset = 6 + i * 7
             plant.data.qpos[offset : offset + 3] = [
                 *log.initial_xy[i],
@@ -113,6 +119,54 @@ class FixtureTests(unittest.TestCase):
             )
         )
         np.testing.assert_allclose(plant.data.qpos[6:8], log.initial_xy[0], atol=0.0001)
+
+    def test_three_pills_settle_independently_on_the_larger_support(self):
+        plant, log = self.plant("clustered")
+        self.tick(plant, log, 400)
+        self.assertEqual(plant.model.nq, 27)
+        self.assertEqual(plant.model.joint(8).name, "free_third")
+        self.assertTrue(np.asarray(log.support_truth)[-150:].all())
+        self.assertEqual(len(log.third_truth), 400)
+
+    def test_wrist_camera_is_fixed_to_the_actual_gripper_frame(self):
+        plant, _log = self.plant("nominal")
+        for pan in (0.75, 0.55):
+            plant.data.qpos[0] = pan
+            mj.mj_forward(plant.model, plant.data)
+            site = plant.data.site("gripper_frame")
+            expected = site.xpos + site.xmat.reshape(3, 3) @ MOUNT_POSITION
+            np.testing.assert_allclose(
+                calibration(plant.model, plant.data).origin, expected, atol=1e-12
+            )
+
+    def test_wrist_axis_conversion_preserves_support_plane_orientation(self):
+        plant, _log = self.plant("nominal")
+        wrist = calibration(plant.model, plant.data)
+        overhead = Camera(
+            960,
+            640,
+            800,
+            800,
+            480,
+            320,
+            (0.275, 0, 0.8),
+            (1, 0, 0),
+            (0, -1, 0),
+            (0, 0, -1),
+        )
+        xy = np.array([0.22448, 0.02036])
+        details = metadata(wrist, overhead, xy, 0.0185, 1)
+        for heading in (0, 0.3, 1.0, 1.5, 2.8):
+            direction = np.array([math.cos(heading), math.sin(heading)]) * 0.006
+            a, b = [
+                project(wrist, (*p, 0.0185)) for p in (xy - direction, xy + direction)
+            ]
+            axis = math.degrees(math.atan2(*(b - a)[::-1])) % 180
+            converted = axis_to_overhead(axis, details)
+            expected = -math.degrees(heading) % 180
+            self.assertAlmostEqual(
+                math.remainder(converted - expected, 180), 0, places=8
+            )
 
     def test_no_motion_stop_has_no_jobs_or_command_match(self):
         with tempfile.TemporaryDirectory() as directory:

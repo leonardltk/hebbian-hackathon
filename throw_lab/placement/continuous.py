@@ -29,6 +29,7 @@ def next_cycle(result, *, full_driver=False):
         and result.get("outcome") == "placed"
         and result.get("pick_verified") is True
         and result.get("release_verified") is True
+        and result.get("landing_verified") is True
         and not result.get("issue")
         and not result.get("task_issue")
         and not result.get("cancelled")

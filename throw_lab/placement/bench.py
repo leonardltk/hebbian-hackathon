@@ -101,6 +101,7 @@ class BenchPlacement(DecisionLoop):
                 "One-call bench operation needs live observations and Astra"
             )
         self.grasp_only = grasp_only
+        self.workspace = None
         self.tools = TaskTools(driver, self.log, replay=not external.survey)
         self.tools.grasp_only = grasp_only
         if external.survey and driver:
@@ -134,6 +135,7 @@ class BenchPlacement(DecisionLoop):
         self.model_verdict = None
         self.aborted = None
         self.released = False
+        self.landing_verified = False
         self.home_ready = False
         self.stable = False
         self.outcome = Outcome.UNKNOWN
@@ -473,6 +475,18 @@ class BenchPlacement(DecisionLoop):
                     **asdict(plate),
                 )
                 self.support_seen = True
+            elif stage == "preflight" and self.grasp_only:
+                if self.workspace is None:
+                    raise Unobserved("Missing approved workspace reference")
+                exposure = self.camera.last_exposure
+                await self.workspace.authorize(
+                    image,
+                    (self.station.key, exposure.get("camera")),
+                    self.log.path / exposure["file"],
+                )
+                self.log.event(
+                    stage, "workspace_reference", camera=exposure.get("camera")
+                )
             elif stage == "start_confirmed":
                 self.start_pill = None
                 try:
@@ -480,7 +494,14 @@ class BenchPlacement(DecisionLoop):
                 except Unobserved as exc:
                     self.log.event(stage, "support_hidden", detail=str(exc))
                 else:
-                    self.start_pill = workspace_pill(image, patch)
+                    if self.workspace is not None and self.workspace.unchanged(
+                        image, patch
+                    ):
+                        self.start_pill = workspace_pill(image, patch)
+                    else:
+                        self.log.event(
+                            stage, "workspace_changed", motion_requested=False
+                        )
                     if self.start_pill is not None:
                         # Idle periods can last for many hours. Bound the history.
                         self.support_views[:] = [*self.support_views[-1:], patch]
@@ -1408,6 +1429,7 @@ class BenchPlacement(DecisionLoop):
             )
         ):
             self.outcome = Outcome.PLACED
+            self.landing_verified = True
         self.log.event(
             "landing",
             "placement_evidence",
@@ -1604,6 +1626,7 @@ class BenchPlacement(DecisionLoop):
             "reset_verified": self.reset_verified,
             "reset_moved": self.reset_moved,
             "release_verified": self.released,
+            "landing_verified": self.landing_verified,
             "ready_for_normal_return": self.home_ready,
             "committed_target_px": self.committed.center_px if self.committed else None,
             "observed_descent": self.entry.status if self.entry else None,

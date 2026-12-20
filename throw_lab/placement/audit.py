@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import math
 from pathlib import Path
 
 import numpy as np
@@ -150,6 +151,7 @@ def check_images(folder, events, config, result):
 
     samples = []
     flight = []
+    selected = None
     for e in events:
         if e["event"] == "selection":
             views = see.candidates(frame(e["stamp_ns"]))
@@ -162,9 +164,20 @@ def check_images(folder, events, config, result):
         if e["event"] != "objects":
             continue
         f = frame(e["stamp_ns"])
-        xyz = see.spatial(
-            f, near=e["pill_m"] if e["stage"].startswith("locate") else None
-        )
+        # Older recordings used the prior only for the first localization.
+        near = e["pill_m"] if e["stage"].startswith("locate") else None
+        if e.get("support_prior_m") is not None:
+            require(
+                selected is not None
+                and (e["stage"].startswith("locate") or e["stage"] == "lower"),
+                "Unexpected support prior",
+            )
+            near = e["support_prior_m"]
+            require(
+                math.dist(near, (*selected.xy, geom.support_z + geom.radius)) < 0.003,
+                "Support prior changed identity",
+            )
+        xyz = see.spatial(f, near=near)
         cup = see.target(f)
         require(
             np.allclose(xyz, e["pill_m"], atol=1e-8, rtol=0)
@@ -241,7 +254,65 @@ def audit(folder):
         )
     case_data = {}
     fixture = json.loads((folder / "fixture.json").read_text())
-    if fixture["case"] in ("multiple", "distractors"):
+    if fixture["case"] == "clustered":
+        selections = [e for e in events if e["event"] == "selection"]
+        require(
+            pills is not None and len(pills) == 3 and len(selections) <= 1,
+            "Missing three-object evidence",
+        )
+        selected = 0
+        selection_matches = False
+        if selections:
+            distances = np.linalg.norm(pills[:, 0, 1:3] - selections[0]["xy_m"], axis=1)
+            selected = int(np.argmin(distances))
+            selection_matches = bool(distances[selected] < 0.005)
+            require(
+                selection_matches and np.array_equal(rows, pills[selected]),
+                "Selected object does not match physics evidence",
+            )
+        else:
+            require(
+                not stages and not result["pick_verified"],
+                "Motion has no object selection evidence",
+            )
+        scored = []
+        for i, pill in enumerate(pills):
+            require(
+                len(pill) == len(rows)
+                and np.allclose(pill[:, 0], rows[:, 0], atol=1e-9, rtol=0),
+                "Unmatched object physics ticks",
+            )
+            scored.append(
+                {
+                    "name": ("pill", "pill_other", "pill_third")[i],
+                    "selected": i == selected,
+                    "initial_xy_m": fixture["pills_xy_m"][i],
+                    "final_m": pill[-1, 1:4].tolist(),
+                    "contained": bool(len(pill) >= 150 and pill[-150:, 11].all()),
+                    "on_support": bool(len(support) >= 150 and support[-150:, i].all()),
+                    "lifted": bool(((pill[:, 3] > 0.04) & (pill[:, 10] > 0)).any()),
+                }
+            )
+        others = [pill for pill in scored if not pill["selected"]]
+        case_data = {
+            "selected_pill": scored[selected]["name"],
+            "selection_matches_initial": selection_matches,
+            "selected_contained": settled,
+            "unselected_on_support": all(pill["on_support"] for pill in others),
+            "unselected_lifted": any(pill["lifted"] for pill in others),
+            "unselected_contained": any(pill["contained"] for pill in others),
+            "pills": scored,
+        }
+        require(
+            result["outcome"] != Outcome.PLACED
+            or (
+                case_data["unselected_on_support"]
+                and not case_data["unselected_lifted"]
+                and not case_data["unselected_contained"]
+            ),
+            "Placement disturbed another capsule",
+        )
+    elif fixture["case"] in ("multiple", "distractors"):
         selections = [e for e in events if e["event"] == "selection"]
         require(
             len(selections) <= 1 and pills is not None and len(pills) == 2,

@@ -106,6 +106,20 @@ async def normal_return(arm, log, stage):
     }
 
 
+def verified_arrival(result, evaluation, replay):
+    """Require agreement before the simulated scheduler can start another cycle."""
+    return bool(
+        result.get("outcome") == "placed"
+        and result.get("committed_target_m") is not None
+        and result.get("crossing_error_m") is not None
+        and evaluation.get("contained") is True
+        and evaluation.get("settled_ms", 0) >= 150
+        and evaluation.get("lifted_between_fingers") is True
+        and replay.get("outcome") == "placed"
+        and replay.get("contained") is True
+    )
+
+
 async def cycle(output, case, driver, *, pause_s):
     geo = TaskGeometry()
     log = Trial(output, case)
@@ -200,6 +214,7 @@ async def cycle(output, case, driver, *, pause_s):
     result = {
         **result,
         **returned,
+        "landing_verified": verified_arrival(result, evaluation, replay),
         "release_verified": bool(
             result["outcome"] == "placed"
             and evaluation["contained"]

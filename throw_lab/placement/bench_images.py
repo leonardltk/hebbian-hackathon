@@ -161,3 +161,60 @@ def workspace_pill(rgb, plate):
     ):
         return None
     return tuple(map(float, center + (x, y)))
+
+
+class WorkspaceReference:
+    """Retain one supervised start view across cycles. Never learn from a wait."""
+
+    def __init__(self, confirm):
+        self.confirm = confirm
+        self.reference = None
+        self.source = None
+
+    async def authorize(self, image, source, file):
+        if self.reference is not None:
+            if source != self.source:
+                raise Unobserved("The approved workspace camera changed")
+            return
+        if not await self.confirm(file):
+            raise Unobserved("Workspace clearance was not confirmed")
+        self.reference = image.copy()
+        self.source = source
+
+    def unchanged(self, image, plate):
+        """Veto a spatially coherent change anywhere in the registered view.
+
+        Only the observed capsule can enter or leave the plate. This change
+        detector cannot identify people or establish clearance behind occlusions.
+        """
+        ref = self.reference
+        if ref is None or image.shape != ref.shape or image.shape != (*BENCH[::-1], 3):
+            return False
+
+        # Downsample the complete view, including the arm and the return path.
+        # Suppress only brown-to-purple transitions at the observed support.
+        def cells(rgb):
+            return rgb.reshape(135, 8, 240, 8, 3).mean((1, 3))
+
+        a, b = cells(ref), cells(image)
+        changed = np.max(np.abs(a - b), axis=2) > 32
+        y, x = np.indices(changed.shape)
+        u, v = plate.center_px
+        disk = (8 * x + 4 - u) ** 2 + (8 * y + 4 - v) ** 2 <= (
+            min(plate.size_px) / 2
+        ) ** 2
+
+        def purple(rgb):
+            r, g, b = rgb.transpose(2, 0, 1)
+            return (b >= g + 18) & (r >= g + 20) & (b >= r - 20)
+
+        def brown(rgb):
+            r, g, b = rgb.transpose(2, 0, 1)
+            return (r > g + 18) & (r > b + 3) & (r < 155) & (g < 110) & (b < 132)
+
+        changed &= ~(disk & ((purple(a) & brown(b)) | (brown(a) & purple(b))))
+        # Reject a 3-by-3 block, a coherent thin change or widespread changes.
+        if changed.sum() > 160:
+            return False
+        windows = np.lib.stride_tricks.sliding_window_view(changed, (5, 5))
+        return bool(windows.sum(axis=(-2, -1)).max() < 9)

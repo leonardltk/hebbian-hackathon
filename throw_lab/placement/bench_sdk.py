@@ -460,6 +460,10 @@ class BenchSession:
                 )
                 if not Start.measured(self.station, first).matches(self.station, start):
                     raise Unobserved("The start state changed during the handoff")
+                if self.app.grasp_only:
+                    # Session acquisition can take time. Check the full view again
+                    # before enable or the first command of an existing hold.
+                    await self.app.authorize_start(start, watch_plate=False)
                 if disabled:
                     self.ctrl.stage = "enable"
                     self.last_mode = None
@@ -671,6 +675,7 @@ async def bench(
     previous_return=None,
     upright_reference=None,
     confirm_raised=None,
+    workspace=None,
 ):
     if not robot or robot != station.identity.robot_id:
         raise ValueError("The explicitly selected robot must match the station")
@@ -681,7 +686,10 @@ async def bench(
     if execute and (not isinstance(driver, AstraLoop) or driver.model != BENCH_MODEL):
         raise ValueError("The physical application requires the GPT-6.3 Astra API")
     if grasp_only and (
-        not execute or resume_occupied or (previous_return and not watch_plate)
+        not execute
+        or resume_occupied
+        or workspace is None
+        or (previous_return and (not watch_plate or workspace.reference is None))
     ):
         raise ValueError(
             "One-call mode requires a supervised placement from a verified start"
@@ -746,6 +754,7 @@ async def bench(
                 session.watch_plate = watch_plate
                 session.previous_return = previous_return
                 session.app.upright = reset
+                session.app.workspace = workspace
                 session.confirm_raised = confirm_raised
                 if execute and resume_occupied:
                     await session.continue_once(resume_occupied)

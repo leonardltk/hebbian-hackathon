@@ -57,7 +57,7 @@ def pixels(image, feature):
     return xy
 
 
-def groups(points, gap=3):
+def groups(points, gap=3, *, minimum=20):
     """Separate disconnected objects, including two pills on one support."""
     # Connectivity in the sparse pixel set, evaluated only during acquisition.
     todo = set(map(tuple, points.astype(int)))
@@ -73,7 +73,7 @@ def groups(points, gap=3):
                     if (i, j) in todo:
                         todo.remove((i, j))
                         stack.append((i, j))
-        if len(region) >= 20:
+        if len(region) >= minimum:
             pieces.append(np.asarray(region, dtype=float) + 0.5)
     return sorted(pieces, key=lambda part: tuple(part.mean(0)))
 
@@ -207,8 +207,9 @@ class Perception:
                 uv = pixels(frame.images[name], "pill")
                 excluded = self.unselected_support + self.off_support
                 if excluded:
-                    pieces = groups(uv)
+                    pieces = groups(uv, minimum=4)
                     eligible = []
+                    fragments = []
                     for piece in pieces:
                         center = piece.mean(0)
                         if any(
@@ -219,10 +220,26 @@ class Perception:
                             for xyz in excluded
                         ):
                             continue
-                        eligible.append(piece)
+                        if len(piece) >= 20:
+                            eligible.append(piece)
+                        elif near is not None:
+                            # A finger can hide the middle of the selected pill.
+                            # Only recover small, separate ends inside its measured
+                            # footprint. A fragment cannot establish a new object.
+                            scale = (
+                                np.linalg.norm(np.subtract(near, cam.origin)) / cam.fx
+                            )
+                            if (
+                                np.max(
+                                    np.linalg.norm(piece - project(cam, near), axis=1)
+                                )
+                                * scale
+                                <= self.geometry.half_length + 0.002
+                            ):
+                                fragments.append(piece)
                     if len(eligible) != 1:
                         continue
-                    uv = eligible[0]
+                    uv = np.vstack([eligible[0], *fragments])
                 if near is not None:
                     p = project(cam, near)
                     scale = np.linalg.norm(np.subtract(near, cam.origin)) / cam.fx

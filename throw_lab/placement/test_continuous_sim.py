@@ -5,10 +5,33 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
-from .continuous_sim import ScriptedSelection, main
+from .continuous_sim import ScriptedSelection, main, verified_arrival
 
 
 class ContinuousSimulationCliTests(unittest.TestCase):
+    def test_false_placement_or_missing_descent_cannot_restart(self):
+        placed = {
+            "outcome": "placed",
+            "committed_target_m": [0.3, 0.1],
+            "crossing_error_m": [0, 0],
+        }
+        truth = {"contained": True, "settled_ms": 150, "lifted_between_fingers": True}
+        audited = {"outcome": "placed", "contained": True}
+        self.assertTrue(verified_arrival(placed, truth, audited))
+        for override in (
+            {"contained": False, "settled_ms": 0},
+            {"settled_ms": 149},
+            {"lifted_between_fingers": False},
+        ):
+            self.assertFalse(verified_arrival(placed, truth | override, audited))
+        self.assertFalse(verified_arrival(placed, truth, {}))
+        self.assertFalse(
+            verified_arrival(placed | {"crossing_error_m": None}, truth, audited)
+        )
+        self.assertFalse(
+            verified_arrival(placed | {"outcome": "unverified"}, truth, audited)
+        )
+
     def test_default_selects_requested_live_model(self):
         with (
             tempfile.TemporaryDirectory() as folder,

@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import numpy as np
 from hebbian_rua.client.contract.server_api import (
@@ -121,6 +121,54 @@ def camera(x):
 
 
 class CalibrationTests(unittest.TestCase):
+    def test_separate_tip_requires_a_unique_main_component_and_support_prior(self):
+        # Two gripper-occluded patches and a clearly separate table distractor.
+        cams = {
+            name: Camera(
+                800,
+                300,
+                1000,
+                1000,
+                400,
+                150,
+                (x, 0, 1),
+                (1, 0, 0),
+                (0, -1, 0),
+                (0, 0, -1),
+            )
+            for name, x in (("overhead", 0), ("left", -0.2), ("right", 0.2))
+        }
+        see = Perception(cams, TaskGeometry())
+        see.off_support = ((0.08, 0, 0),)
+
+        def patch_at(x, count):
+            return (
+                np.array([(x + i % 5, i // 5 - 2) for i in range(count)], dtype=float)
+                + 0.5
+            )
+
+        def measured(*parts, near=None):
+            def segments(name, feature):
+                return np.vstack(parts) + project(cams[name], (0, 0, 0))
+
+            frame = Frame(1, {name: name for name in cams})
+            with patch("throw_lab.placement.perception.pixels", side_effect=segments):
+                return see.spatial(frame, near=near)
+
+        body, tip, other = patch_at(-8, 25), patch_at(8, 7), patch_at(78, 25)
+        main = measured(body, tip, other)
+        recovered = measured(body, tip, other, near=(0, 0, 0))
+        expected = np.vstack([body, tip]).mean(0)[0] / 1000
+        self.assertAlmostEqual(recovered[0], expected)
+        self.assertGreater(recovered[0], main[0])
+        self.assertAlmostEqual(
+            measured(body, patch_at(18, 7), other, near=(0, 0, 0))[0], main[0]
+        )
+        with self.assertRaises(Unobserved):
+            measured(tip, other, near=(0, 0, 0))
+        with self.assertRaises(Unobserved):
+            measured(body, patch_at(10, 25), other, near=(0, 0, 0))
+
     def test_recover_a_point_from_rays_in_metres(self):
         cameras = [camera(x) for x in (-0.30, 0.30)]
         point = (0.022, 0.032, 0.16)
