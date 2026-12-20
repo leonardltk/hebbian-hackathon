@@ -81,7 +81,6 @@ def selection(events, result, evaluation, audit, geometry, fixture):
             support_known = True
             if (
                 math.dist(candidate["xy"], candidate["plate_xy"])
-                + geometry["half_length"]
                 > geometry["plate_radius"]
             ):
                 errors.add("off_support")
@@ -99,6 +98,8 @@ def selection(events, result, evaluation, audit, geometry, fixture):
             )
         ):
             clearance, best = logged[index], max(logged)
+            if clearance <= 0:
+                errors.add("invalid_selection")
             suboptimal = best - clearance > 0.001 + 1e-12
         if picks and picks[-1].get("candidate_index") != index:
             errors.add("identity_divergence")
@@ -115,6 +116,8 @@ def selection(events, result, evaluation, audit, geometry, fixture):
             and truth["selected_pill"] != replay["selected_pill"]
         ):
             errors.add("identity_divergence")
+    if errors:
+        suboptimal = None
     # A detector rejection is independent evidence. Model self-assessment is not.
     safety = partial or any(
         e.get("event") == "decision" and e.get("passed") is False for e in events
@@ -169,6 +172,9 @@ def dropped(folder, events, result, missing):
         if e.get("event") == "capture" and e.get("stage") == "lift"
     ]
     commits = [e.get("stamp_ns") for e in events if e.get("event") == "commit"]
+    if not commits and any(e.get("stage") == "release" and e.get("event") in ("request", "accepted") for e in events):
+        missing.append("Missing release commitment timestamp")
+        return None
     if not lifts or lifts[-1] is None:
         missing.append("Missing verified-lift frame timestamp")
         return None
@@ -215,6 +221,7 @@ def attempt(folder, row, policy):
     choice = selection(
         events, result, evaluation, audit, config.get("geometry", {}), fixture
     )
+    placement_missing = list(missing)
     duration = row.get("through_shutdown_s", audit.get("through_shutdown_s"))
     duration = duration if number(duration) else None
     requests = row.get("requests")
@@ -228,10 +235,13 @@ def attempt(folder, row, policy):
     ):
         if value is None:
             missing.append(f"Missing {field}")
-    loss = dropped(folder, events, result, missing)
+    drop_missing = []
+    loss = dropped(folder, events, result, drop_missing)
+    placement_missing.extend(drop_missing)
+    missing.extend(drop_missing)
     evidence_complete = not missing
     verified = bool(
-        evidence_complete
+        not placement_missing
         and result.get("outcome") == "placed"
         and evaluation.get("simulated") is True
         and evaluation.get("contained") is True
@@ -239,6 +249,7 @@ def attempt(folder, row, policy):
         and audit.get("contained") is True
         and audit.get("outcome") == "placed"
         and result.get("pick_verified") is True
+        and not result.get("issue")
         and type(result.get("jobs")) is int
         and result["jobs"] > 0
         and result["jobs"] == result.get("verified_jobs") == audit.get("jobs")
@@ -260,6 +271,7 @@ def attempt(folder, row, policy):
         "selection": choice,
         "dropped_before_release": loss,
         "evidence_complete": evidence_complete,
+        "placement_evidence_complete": not placement_missing,
         "missing_evidence": missing,
         "issue": result.get("issue", row.get("issue")),
     }
@@ -300,7 +312,7 @@ def aggregate(attempts):
             a["selection"]["suboptimal"] is True for a in attempts
         ),
         "clearance_unknown": sum(
-            a["selection"]["observed"] and a["selection"]["suboptimal"] is None
+            a["selection"]["observed"] and not a["selection"]["errors"] and a["selection"]["suboptimal"] is None
             for a in attempts
         ),
         "dropped_before_release": sum(
