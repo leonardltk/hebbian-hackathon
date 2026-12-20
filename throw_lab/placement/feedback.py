@@ -189,6 +189,33 @@ class BenchFeedback:
         return None
 
     async def _poll(self, stage, *, after, mode, command, camera, report):
+        local = getattr(self.rig, "local_camera", None)
+        if camera and local:
+            # An arm sample newer than the command must arrive before we
+            # establish the Mac PTS barrier. Never compare the two epochs.
+            before, _ = await self._poll(
+                stage,
+                after=after,
+                mode=mode,
+                command=command,
+                camera=False,
+                report=report,
+            )
+            frame, metadata = await local.wrist_frame(before)
+            state = await self._confirm(
+                stage, before, report, after=local.last_arm_sample
+            )
+            frame.check(self.rig.calibration, self.last_frame)
+            self.last_frame = frame.stamp_ns
+            self.log.event(
+                stage,
+                "wrist_evidence",
+                clock=self.rig.clock_domain,
+                before_ns=stamp(before),
+                after_ns=stamp(state),
+                **metadata,
+            )
+            return state, frame
         started = time.monotonic()
         while True:
             state = raw = None
@@ -274,6 +301,10 @@ class BenchFeedback:
             report("job_wait_interrupted", None, "job")
             self.log.event(stage, "wait_reconciled", job_id=self.log.last_job_id)
         try:
+            if point == "before_submission" and getattr(self.rig, "local_camera", None):
+                await self.rig.overhead.fresh()
+                if self.rig.clock_domain == "mac_host_pts_ns":
+                    await self.rig.local_camera.fresh()
             state, frame = await self._poll(
                 stage,
                 after=after,
@@ -354,10 +385,10 @@ class BenchFeedback:
                 raise FeedbackUnavailable(str(exc)) from exc
             raise
 
-    async def _confirm(self, stage, state, report):
+    async def _confirm(self, stage, state, report, *, after=0):
         fresh, _ = await self._poll(
             stage,
-            after=stamp(state),
+            after=max(stamp(state), after),
             mode=state.mode,
             command=None,
             camera=False,

@@ -199,6 +199,13 @@ class BenchPlacement(DecisionLoop):
             uncertainty="Visual station references. The held tool is not a measured pill center. No force estimate.",
         )
 
+    def wrist_clock(self):
+        if getattr(self.camera, "settled_wrist", False):
+            return "wrist_receipt_monotonic_ns"
+        if getattr(self.camera, "wrist_camera", None) is not None:
+            return "wrist_host_pts_ns"
+        return "wrist_unix_ns"
+
     async def acquire_views(self, stage, images):
         rgb = await self.camera.snapshot("astra_" + stage)
         support_center = (
@@ -214,7 +221,7 @@ class BenchPlacement(DecisionLoop):
         if self.ctrl.frame is not None and (cloud or stage != "preflight"):
             if (cloud or self.ctrl.stage != "start") and "wrist" not in views:
                 views["wrist"] = wrist(self.ctrl.frame)
-            exposure["wrist_unix_ns"] = str(self.ctrl.frame.stamp_ns)
+            exposure[self.wrist_clock()] = str(self.ctrl.frame.stamp_ns)
         return views, exposure
 
     async def evaluate(self, stage, options, evidence, *, images=None):
@@ -1150,7 +1157,7 @@ class BenchPlacement(DecisionLoop):
         self.recent_retention.append(
             {
                 "stage": stage,
-                "wrist_unix_ns": str(frame.stamp_ns),
+                self.wrist_clock(): str(frame.stamp_ns),
                 "held_pill": pill_measurements(current),
                 "center_shift_px": evidence.center_shift_px,
                 "axis_shift_deg": evidence.axis_shift_deg,
@@ -1404,7 +1411,7 @@ class BenchPlacement(DecisionLoop):
             frame_count=len(stamps),
             **{
                 (
-                    "rua_capture_ns"
+                    getattr(self.camera, "release_clock", "rua_capture_ns")
                     if getattr(self.camera, "name", None)
                     else "host_pts_ns"
                 ): [stamps[p[0]] for p in self.entry.track_px]
@@ -1459,9 +1466,15 @@ class BenchPlacement(DecisionLoop):
                 self.original_opening, self.ctrl.feedback.gripper_opening
             ),
         )
-        stable = restored.stamp_ns - view.stamp_ns >= 150_000_000 and all(
-            contents_match(x, y) or same_cup_view(x, y)
-            for x, y in ((a, b), (b, c), (a, c))
+        # Receipt times cannot measure the interval between exposures.
+        timed = not getattr(self.camera, "settled_wrist", False)
+        stable = (
+            timed
+            and restored.stamp_ns - view.stamp_ns >= 150_000_000
+            and all(
+                contents_match(x, y) or same_cup_view(x, y)
+                for x, y in ((a, b), (b, c), (a, c))
+            )
         )
         if stable and not (
             contents_match(a, b) and contents_match(b, c) and contents_match(a, c)
@@ -1516,7 +1529,7 @@ class BenchPlacement(DecisionLoop):
             "landing",
             "placement_evidence",
             stable=stable,
-            span_ns=restored.stamp_ns - view.stamp_ns,
+            span_ns=restored.stamp_ns - view.stamp_ns if timed else None,
             before_count=self.before.count if self.before else None,
             after_count=c.count,
             target_moved=changed,

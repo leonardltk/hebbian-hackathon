@@ -32,6 +32,7 @@ class ObservationGap(ConnectionError):
 
 class WristRig:
     clock_domain = "rua_unix_ns"
+    local_camera = None
 
     def __init__(self, client, identity, workspace=None):
         self.calibration = {"wrist": Format(*WRIST)}
@@ -45,7 +46,7 @@ class WristRig:
         )
 
     def barrier(self, held_ns):
-        return held_ns
+        return time.monotonic_ns() if self.local_camera else held_ns
 
     async def observation(self):
         """Validate the selected devices before inspecting image timing."""
@@ -180,10 +181,18 @@ class ExternalCamera:
     survey = True
 
     def __init__(
-        self, helper: Path, selector: str, log, *, preview=False, wait_for_device=False
+        self,
+        helper: Path,
+        selector: str,
+        log,
+        *,
+        preview=False,
+        wait_for_device=False,
+        role=None,
     ):
         self.helper, self.selector, self.log = helper, selector, log
         self.preview = preview
+        self.role = role
         self.wait_for_device = wait_for_device
         self.diagnostics = None
         self.camera_issue = None
@@ -246,6 +255,7 @@ class ExternalCamera:
         self.process = await asyncio.create_subprocess_exec(
             self.helper.resolve(),
             self.selector,
+            *([f"--{self.role}"] if self.role else []),
             *(["--preview"] if self.preview else []),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
@@ -293,6 +303,8 @@ class ExternalCamera:
         try:
             while True:
                 self.latest = await Packet.read(self.process.stdout, self.latest)
+                if self.role and self.latest.device != self.selector:
+                    raise Unobserved("USB camera does not match the selected device")
                 if self.recording is not None:
                     # A feedback gap before submission can be arbitrarily long.
                     # Keep a rolling baseline until the journal records release.
@@ -312,14 +324,19 @@ class ExternalCamera:
     async def fresh(self, timeout=3):
         # The host callback stamps an exposure in the helper's own clock domain.
         # Discard any already queued frames or buffered before the latest hold.
-        after = time.time_ns()
+        # The role-aware helper converts PTS to Core Media host time.
+        # On macOS Python reads the same mach_absolute_time clock.
+        clock = time.monotonic_ns if self.role else time.time_ns
+        after = clock()
         async with asyncio.timeout(timeout):
             while True:
                 if self.reader.done():
                     self.reader.result()
                     raise Unobserved("Camera reader is unavailable")
-                if self.latest and after < self.latest.local_ns <= time.time_ns():
-                    return self.latest
+                if self.latest:
+                    stamp = self.latest.pts_ns if self.role else self.latest.local_ns
+                    if after < stamp <= clock():
+                        return self.latest
                 self.changed.clear()
                 await self.changed.wait()
 
@@ -335,7 +352,11 @@ class ExternalCamera:
                 "index": packet.index,
                 "host_pts_ns": packet.pts_ns,
             }
-            return decode(packet.jpeg, BENCH)
+            return (
+                calibrated_image(packet.jpeg, BENCH)
+                if self.role
+                else decode(packet.jpeg, BENCH)
+            )
 
     async def begin(self):
         self.submissions_before_release = self.log.counts["submission"]
@@ -360,5 +381,6 @@ class ExternalCamera:
                 rows.append({"file": filename, **frame.metadata()})
             save(folder / "frames.json", rows)
         return [frame.pts_ns for frame in frames], (
-            decode(frame.jpeg, BENCH) for frame in frames
+            (calibrated_image if self.role else decode)(frame.jpeg, BENCH)
+            for frame in frames
         )

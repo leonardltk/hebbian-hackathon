@@ -69,7 +69,12 @@ class Controller:
             )
             if self.bench_feedback:
                 paired, frame = await self.bench_feedback.read(
-                    stage, after_ns=after, camera=True, point="wrist"
+                    stage,
+                    after_ns=int(s.sampled_unix_nano.root)
+                    if getattr(self.rig, "local_camera", None)
+                    else after,
+                    camera=True,
+                    point="wrist",
                 )
                 measured = self.remember(paired)
             else:

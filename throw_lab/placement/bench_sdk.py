@@ -86,7 +86,7 @@ def reviewed_start(path, station):
     return start
 
 
-def match_session(session, ident, workspace=None):
+def match_session(session, ident, workspace=None, *, usb_wrist=False):
     active = [c for c in session.clients if c.disconnected_unix_nano is None]
     arms = [(d.name, d.adapter_serial) for d in session.devices if d.kind == "arm"]
     cameras = [
@@ -97,7 +97,7 @@ def match_session(session, ident, workspace=None):
         or not session.recording
         or len(active) != 1
         or arms != [(ident.arm, ident.serial)]
-        or (ident.wrist, ident.wrist_id) not in cameras
+        or (not usb_wrist and (ident.wrist, ident.wrist_id) not in cameras)
         or (workspace and sum(name == workspace for name, _ in cameras) != 1)
     ):
         raise Unobserved("Session ownership, arm, camera or recording does not match")
@@ -113,6 +113,20 @@ class BenchSession:
         workspace = camera if isinstance(camera, CloudCamera) else None
         self.workspace_name = workspace.name if workspace else None
         self.rig = WristRig(client, station.identity, workspace)
+        self.usb_wrist = isinstance(
+            getattr(camera, "wrist_camera", None), ExternalCamera
+        )
+        if getattr(camera, "settled_wrist", False) is True:
+            from .settled import SettledWrist
+
+            self.rig.local_camera = SettledWrist(self.rig)
+            self.rig.clock_domain = "wrist_receipt_monotonic_ns"
+        if self.usb_wrist:
+            self.rig.required_cameras = ()
+            self.rig.local_camera = camera.wrist_camera
+            self.rig.clock_domain = "mac_host_pts_ns"
+        if self.rig.local_camera:
+            self.rig.overhead = camera
         self.ctrl = Controller(
             client, station.identity.arm, self.rig, station.mount, log
         )
@@ -168,7 +182,12 @@ class BenchSession:
             raise FeedbackUnavailable(
                 "RUA session, recording or client ownership changed"
             )
-        match_session(current, self.station.identity, self.workspace_name)
+        match_session(
+            current,
+            self.station.identity,
+            self.workspace_name,
+            usb_wrist=self.usb_wrist,
+        )
         self.log.event("recovery", "session_confirmed", session_id=current.id)
 
     async def review_feedback(self, stage, point, state, frame, reasons):
@@ -201,7 +220,7 @@ class BenchSession:
                 mode=ArmMode.disabled if disabled else ArmMode.holding,
                 point="wrist",
             )
-        if self.workspace_name:
+        if self.workspace_name or self.rig.local_camera:
             self.ctrl.frame = frame
         self.log.image(stage, frame)
         self.log.event(stage, "feedback", state=state.model_dump(mode="json"))
@@ -482,7 +501,12 @@ class BenchSession:
             first, session = await self.acquire(stack, first)
             if session.phase.state != "active":
                 raise FeedbackUnavailable("RUA did not confirm an active session")
-            match_session(session, self.station.identity, self.workspace_name)
+            match_session(
+                session,
+                self.station.identity,
+                self.workspace_name,
+                usb_wrist=self.usb_wrist,
+            )
             self.connection = session
             self.session_id = session.model_dump(mode="json")["id"]
             save(self.log.path / "session.json", session.model_dump(mode="json"))
@@ -499,6 +523,15 @@ class BenchSession:
                     # Session acquisition can take time. Check the full view again
                     # before enable or the first command of an existing hold.
                     await self.app.authorize_start(start, watch_plate=False)
+                if self.rig.local_camera:
+                    await self.confirm_session()
+                    start, _ = await self.watch.read(
+                        "confirmed_start", mode=start.mode, point="before_submission"
+                    )
+                    if not Start.measured(self.station, first).matches(
+                        self.station, start
+                    ):
+                        raise FeedbackUnavailable("Arm changed during workspace checks")
                 if disabled:
                     self.ctrl.stage = "enable"
                     self.last_mode = None
@@ -673,13 +706,16 @@ class BenchSession:
                 self.enabled = False
             elif ready(state):
                 self.enabled = True
-                fresh, frame = await self.rig.read(int(state.sampled_unix_nano.root))
-                self.log.image("inspection", frame)
-                self.log.event(
-                    "inspection",
-                    "observation",
-                    matched=command_id(state) == command_id(fresh),
-                )
+                if not self.rig.local_camera:
+                    fresh, frame = await self.rig.read(
+                        int(state.sampled_unix_nano.root)
+                    )
+                    self.log.image("inspection", frame)
+                    self.log.event(
+                        "inspection",
+                        "observation",
+                        matched=command_id(state) == command_id(fresh),
+                    )
                 self.log.event(
                     "inspection", "operator_review", stage_of_failure=self.ctrl.stage
                 )
@@ -756,6 +792,8 @@ async def bench(
     selector,
     helper,
     cloud_cameras=True,
+    usb_inputs=None,
+    settled_cloud=False,
     execute=False,
     supervised=False,
     use_cli=False,
@@ -772,6 +810,20 @@ async def bench(
     confirm_raised=None,
     workspace=None,
 ):
+    if settled_cloud or usb_inputs is not None:
+        if (
+            cloud_cameras != settled_cloud
+            or (settled_cloud and usb_inputs is not None)
+            or resume_occupied
+            or previous_return
+            or watch_plate
+            or (execute and not grasp_only)
+        ):
+            raise ValueError("Select one camera source for a single new placement")
+        if usb_inputs is not None:
+            from .usb import check_inputs
+
+            check_inputs(*usb_inputs)
     if not robot or robot != station.identity.robot_id:
         raise ValueError("The explicitly selected robot must match the station")
     if execute and not supervised:
@@ -812,7 +864,13 @@ async def bench(
         supervised=supervised,
         robot_id=robot,
         external_selector=selector,
-        camera_transport="rua_cloud" if cloud_cameras else "legacy_usb",
+        camera_transport="settled_cloud"
+        if settled_cloud
+        else ("usb_with_settled_wrist" if usb_inputs[1] is None else "direct_usb")
+        if usb_inputs
+        else "rua_cloud"
+        if cloud_cameras
+        else "legacy_usb",
     )
     session = None
     diagnostic_mode = None
@@ -821,19 +879,32 @@ async def bench(
     try:
         token = credentials(use_cli)
         async with RuaClient(CLOUD, robot=robot, bearer_token=token) as client:
-            source = (
-                CloudCamera(
+            if settled_cloud:
+                from .settled import SettledCloud
+
+                source = SettledCloud(
                     client,
                     station.identity,
                     selector,
                     log,
                     preview=helper if preview else None,
                 )
-                if cloud_cameras
-                else ExternalCamera(
+            elif usb_inputs:
+                from .usb import open_inputs
+
+                source = open_inputs(usb_inputs, log, preview=preview)
+            elif cloud_cameras:
+                source = CloudCamera(
+                    client,
+                    station.identity,
+                    selector,
+                    log,
+                    preview=helper if preview else None,
+                )
+            else:
+                source = ExternalCamera(
                     helper, selector, log, preview=preview, wait_for_device=watch_plate
                 )
-            )
             async with source as camera:
                 from .resume import SurveyContinuation
 

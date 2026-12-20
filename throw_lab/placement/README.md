@@ -28,6 +28,58 @@ swiftc -module-cache-path "$PWD/.local/swift-module-cache" -O \
   throw_lab/placement/CloudPreview.swift -o .local/placement-cloud-preview
 ```
 
+### Run one supervised cycle without cloud capture timestamps
+
+Use this separate mode only at the bench with an operator at the local stop.
+The usual launcher still requires capture times.
+With untimed cloud video, the app assumes the video delay is shorter than the stationary wait.
+The app waits 3.1 seconds, then checks three different, visually stable images from each cloud view used for a decision.
+It rejects slow requests, repeated wrist images, stalled overhead video and changes in the measured hold.
+A delayed stream can still show a consistent old scene.
+Receipt times cannot prove that an image was captured after a move.
+
+From the project root, check both cloud cameras and the arm without requesting control.
+
+```sh
+./stationary --cloud --preflight
+```
+
+After the preflight passes, check the conditions in step 1 of [Start continuous operation](#start-continuous-operation).
+Use the cloud preview helper built above.
+Run `./stationary --cloud --start` for one guided attempt.
+Check the actual bench and camera view before typing `START`.
+The app can send images to Astra and move the arm after startup confirmation.
+It does not prompt after each move or start another cycle automatically.
+With an untimed wrist camera, the app cannot measure landing stability and leaves the result unverified.
+Check the cup and the reported arm state before another attempt.
+
+#### Use a USB overhead camera on the bench Mac
+
+Keep the registered mounts, orientation and field of view.
+Build the USB helper and list external USB device IDs.
+
+```sh
+swiftc -module-cache-path "$PWD/.local/swift-module-cache" -O \
+  throw_lab/placement/BenchCamera.swift -o .local/placement-usb
+./stationary
+```
+
+Replace the device IDs in these read-only checks.
+Use the first command for a USB overhead view and an untimed cloud wrist.
+Use the second for two USB cameras.
+
+```sh
+./stationary --overhead OVERHEAD_ID --settled-wrist --preflight
+./stationary --overhead OVERHEAD_ID --wrist WRIST_ID --preflight
+```
+
+The USB helper uses frame presentation times on the Mac host clock.
+The app checks arm feedback before and after the wrist observation.
+It never compares the Mac clock directly with RUA server time.
+RUA can monitor only cameras connected to RUA during an accepted job.
+For USB cameras, the app checks delivery locally before submission.
+After the same preflight and bench checks, replace `--preflight` with `--start` for one guided cycle.
+
 ### Start continuous operation
 
 1. Confirm exclusive control, empty jaws, physical support and clear reset, pickup, carry and return paths.

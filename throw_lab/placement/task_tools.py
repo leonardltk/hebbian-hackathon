@@ -104,7 +104,9 @@ class TaskTools:
                 raise Unobserved("Astra requires the selected secondary camera")
             images, exposure = await self.acquire_views(stage, images or {})
             clock = (
-                "captured_at_unix_ns"
+                "received_monotonic_ns"
+                if exposure and "received_monotonic_ns" in exposure
+                else "captured_at_unix_ns"
                 if exposure and "camera" in exposure
                 else "host_pts_ns"
             )
