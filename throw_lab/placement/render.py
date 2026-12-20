@@ -133,6 +133,7 @@ class RenderRig:
         self.calibration = {}
         self.burst = None
         self.next_ns = 0
+        self.screening = False
         previous = plant.monitor
 
         def sample(source, step):
@@ -193,6 +194,7 @@ class RenderRig:
             return round(self.plant.data.time * 1e9)
 
     async def capture(self, after_ns):
+        self.advance_screening(after_ns)
         async with asyncio.timeout(3):
             while True:
                 with self.plant.lock:
@@ -207,6 +209,7 @@ class RenderRig:
 
     async def wrist_closeup(self, after_ns, xy):
         """Render a newer plant exposure from the fixed, moving wrist mount."""
+        self.advance_screening(after_ns)
         async with asyncio.timeout(3):
             while True:
                 with self.plant.lock:
@@ -218,6 +221,12 @@ class RenderRig:
                 self.plant.check()
                 await asyncio.sleep(0.005)
         return self.expose_wrist(stamp, qpos, target, xy)
+
+    def advance_screening(self, after_ns):
+        if self.screening:
+            with self.plant.lock:
+                while round(self.plant.data.time * 1e9) <= after_ns:
+                    mj.mj_step(self.plant.model, self.plant.data)
 
     def expose_wrist(self, stamp, qpos, target, xy):
         """Render the wrist exposure for an explicit plant snapshot."""

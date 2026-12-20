@@ -478,6 +478,8 @@ async def simulate(
     plant.model.opt.gravity[:] = 0
     rig = RenderRig(plant, geo)
     try:
+        model.opt.gravity[:] = 0
+        rig.screening = True
         async with simulator(plant, output / "controller") as client:
             with plant.lock:
                 d = plant.data
@@ -578,6 +580,11 @@ def stationary_scene(case="nominal"):
         _, image, details = rig.expose_wrist(
             stamp, data.qpos.copy(), data.mocap_pos[0].copy(), positions[0]
         )
-        yield rig, frame, image, details
+        yield rig, frame, {
+            "case": case,
+            "pills_xy_m": positions,
+            "geometry": vars(geo),
+            "initial_wrist": details,
+        }
     finally:
         rig.close()
