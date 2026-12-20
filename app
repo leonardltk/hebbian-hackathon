@@ -6,8 +6,8 @@ usage() {
 Pick and Drop  |  Supervised physical arm
 
   ./app preflight            Read RUA Cloud arm and cameras without control.
-  ./app start                Review the camera view before starting.
-  ./app start --supervised   Confirm bench checks at launch. No prompts.
+  ./app start                Check home, then review the workspace.
+  ./app start --supervised   Confirm bench checks. Powered reset still prompts.
   ./app start --check        Check local files and dependencies offline.
 
 With --supervised you confirm exclusive control, empty jaws, clear paths

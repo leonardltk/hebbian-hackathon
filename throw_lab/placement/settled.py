@@ -8,7 +8,7 @@ import time
 import numpy as np
 
 from ..trials.vision import Unobserved
-from .bench_images import BENCH, WRIST, calibrated_image
+from .bench_images import BENCH, WRIST, calibrated_image, registration_score
 from .cloud_camera import CloudCamera
 from .journal import save
 from .sensors import Frame
@@ -31,6 +31,33 @@ class SettledCloud(CloudCamera):
 
     settled_wrist = True
     release_clock = "received_monotonic_ns"
+
+    async def verify_external(self, rig, station):
+        robot = await self.client.describe_robot()
+        matches = [c for c in robot.cameras or () if c.name == self.name]
+        if (
+            robot.robot != station.identity.profile
+            or len(matches) != 1
+            or not matches[0].available
+            or self.name == station.identity.wrist
+        ):
+            raise Unobserved("External workspace unavailable or ambiguous")
+        obs = await asyncio.wait_for(rig.observation(), 0.8)
+        raw = obs.cameras[self.name]
+        if raw.captured_at_unix_ns is not None:
+            raise Unobserved("External camera clock changed")
+        image = calibrated_image(
+            base64.b64decode(raw.jpeg_base64, validate=True), BENCH
+        )
+        score = registration_score(image, station.registration)
+        if not score >= 0.85:
+            raise Unobserved("External camera landmarks do not match the station")
+        self.log.event(
+            "handoff",
+            "external_camera_verified",
+            camera=self.name,
+            registration_score=score,
+        )
 
     async def _read(self):
         self.seen = set()

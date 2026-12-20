@@ -28,6 +28,20 @@ swiftc -module-cache-path "$PWD/.local/swift-module-cache" -O \
   throw_lab/placement/CloudPreview.swift -o .local/placement-cloud-preview
 ```
 
+### Reset at startup
+
+Both live launchers check home before opening the camera preview.
+Read-only checks never reset the arm.
+If the arm is disabled at the registered pose, the launcher verifies two advancing samples and leaves the motors off.
+For a powered hold, check the saved return pose, empty jaws, clearance and support at power-off before typing `RESET`.
+This prompt also applies with `--supervised`.
+Ordinary disable opens the jaws, returns the arm and turns off torque.
+If the return is uncertain, inspect the arm and RUA before restarting.
+The app does not retry a return or learn a new home automatically.
+
+A station with a rehearsed disabled start can set `upright_reference` to `null` to use the low home directly.
+Keep the matching rehearsal and station files together.
+
 ### Run one supervised cycle without cloud capture timestamps
 
 Use this separate mode only at the bench with an operator at the local stop.
@@ -45,6 +59,10 @@ From the project root, check both cloud cameras and the arm without requesting c
 ```
 
 After the preflight passes, check the conditions in step 1 of [Start continuous operation](#start-continuous-operation).
+If RUA lists the overhead feed outside the recorded devices, set both `workspace_camera` and `external_workspace` to its exact name in the local configuration.
+This option applies only to stationary cloud mode.
+The app checks the registered wrist, arm, recording and client, then checks the external feed against the fixed landmarks.
+Both cameras remain required for placement jobs.
 Use the cloud preview helper built above.
 Run `./stationary --cloud --start` for one guided attempt.
 Check the actual bench and camera view before typing `START`.
@@ -93,7 +111,7 @@ After the same preflight and bench checks, replace `--preflight` with `--start` 
    Enter `UPRIGHT` and press Return only if both conditions hold.
    Press Return without typing to leave motion locked.
 
-To start without prompts, first check all conditions in step 1, including support when power turns off at the upright pose.
+To skip the workspace and upright prompts, first check all conditions in step 1, including support when power turns off at the upright pose.
 Run `./app start --supervised` in an interactive terminal to indicate that you completed those checks.
 This option replaces the `START` and `UPRIGHT` prompts for this run.
 The default driver uses the first registered workspace view as its reference without pausing for image review.

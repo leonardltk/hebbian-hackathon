@@ -82,6 +82,9 @@ def run_bench(args):
                 else HELPER,
                 cloud_cameras=args.cloud,
                 settled_cloud=args.cloud,
+                external_workspace=config.get("external_workspace")
+                if args.cloud
+                else None,
                 usb_inputs=None if args.cloud else (args.overhead, args.wrist),
                 execute=args.start,
                 supervised=args.start,
@@ -94,7 +97,9 @@ def run_bench(args):
                 preview=args.start or not args.cloud,
                 progress=progress,
                 rehearsal=RUNS / config["rehearsal"],
-                upright_reference=RUNS / config["upright_reference"],
+                upright_reference=RUNS / config["upright_reference"]
+                if config["upright_reference"] is not None
+                else None,
                 confirm_raised=confirm_raised,
                 workspace=WorkspaceReference(confirm_workspace) if args.start else None,
             )

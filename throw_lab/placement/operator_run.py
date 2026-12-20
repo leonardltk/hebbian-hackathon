@@ -251,7 +251,7 @@ def main(argv=None):
         action="store_true",
         help=(
             "Confirm exclusive control, empty jaws, clear paths, supervision at the "
-            "stop and support at power-off, including upright. Start without prompts."
+            "stop and support at power-off, including upright. Powered reset still requires RESET."
         ),
     )
     parser.add_argument(
@@ -311,7 +311,9 @@ def run_station(*, grasp_only=True, confirmed_at_launch=False, preflight=False):
                 use_cli=True,
                 maps=maps,
                 rehearsal=RUNS / config["rehearsal"],
-                upright_reference=RUNS / config["upright_reference"],
+                upright_reference=RUNS / config["upright_reference"]
+                if config["upright_reference"] is not None
+                else None,
                 progress=progress,
             )
         )
@@ -357,7 +359,7 @@ def run_station(*, grasp_only=True, confirmed_at_launch=False, preflight=False):
         print("\n  Check exclusive control, empty jaws, support and clear paths for")
         print("  reset, survey, descent, pickup, carry and return.")
         if grasp_only:
-            print("  Opening the read-only preview for startup authorization.")
+            print("  Checking home before opening the workspace preview.")
         elif (
             input("\n  Type START to begin, or press Return to cancel  › ").strip()
             != "START"
@@ -396,7 +398,9 @@ def run_station(*, grasp_only=True, confirmed_at_launch=False, preflight=False):
                 preview=True,
                 watch_plate=True,
                 previous_return=previous_return,
-                upright_reference=RUNS / config["upright_reference"],
+                upright_reference=RUNS / config["upright_reference"]
+                if config["upright_reference"] is not None
+                else None,
                 confirm_raised=partial(
                     confirm_raised, confirmed_at_launch=confirmed_at_launch
                 ),

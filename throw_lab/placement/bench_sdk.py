@@ -112,6 +112,8 @@ class BenchSession:
         self.station = station
         workspace = camera if isinstance(camera, CloudCamera) else None
         self.workspace_name = workspace.name if workspace else None
+        self.external_workspace = None
+        self.startup_home = None
         self.rig = WristRig(client, station.identity, workspace)
         self.usb_wrist = isinstance(
             getattr(camera, "wrist_camera", None), ExternalCamera
@@ -162,6 +164,25 @@ class BenchSession:
         )
         self.ctrl.bench_feedback = self.watch
 
+    async def match_recording(self, session):
+        name = self.workspace_name
+        if (
+            self.external_workspace
+            and self.external_workspace == name
+            and not any(d.kind == "camera" and d.name == name for d in session.devices)
+        ):
+            # Browser feeds can be available to jobs without being part of
+            # the recorded hardware composition. Verify both feeds directly.
+            match_session(session, self.station.identity)
+            if len(session.devices) != 2 or self.rig.required_cameras != (
+                self.station.identity.wrist,
+                name,
+            ):
+                raise Unobserved("Unexpected external camera configuration")
+            await self.rig.workspace.verify_external(self.rig, self.station)
+            return
+        match_session(session, self.station.identity, name, usb_wrist=self.usb_wrist)
+
     async def confirm_session(self):
         """Check the original recording and client. Never acquire another session."""
         current = await self.client.get_session()
@@ -182,12 +203,7 @@ class BenchSession:
             raise FeedbackUnavailable(
                 "RUA session, recording or client ownership changed"
             )
-        match_session(
-            current,
-            self.station.identity,
-            self.workspace_name,
-            usb_wrist=self.usb_wrist,
-        )
+        await self.match_recording(current)
         self.log.event("recovery", "session_confirmed", session_id=current.id)
 
     async def review_feedback(self, stage, point, state, frame, reasons):
@@ -259,6 +275,13 @@ class BenchSession:
             "preflight", "initial_feedback", state=initial.model_dump(mode="json")
         )
         disabled = initial.mode == ArmMode.disabled
+        if self.startup_home:
+            home, moved = self.startup_home
+            if not Start.measured(self.station, home).matches(self.station, initial):
+                raise FeedbackUnavailable("The arm changed after startup reset")
+            if not self.app.upright:
+                self.app.reset_verified = True
+                self.app.reset_moved = moved
         if self.previous_return and (
             not disabled
             or command_id(initial) != self.previous_return["command"]
@@ -501,12 +524,7 @@ class BenchSession:
             first, session = await self.acquire(stack, first)
             if session.phase.state != "active":
                 raise FeedbackUnavailable("RUA did not confirm an active session")
-            match_session(
-                session,
-                self.station.identity,
-                self.workspace_name,
-                usb_wrist=self.usb_wrist,
-            )
+            await self.match_recording(session)
             self.connection = session
             self.session_id = session.model_dump(mode="json")["id"]
             save(self.log.path / "session.json", session.model_dump(mode="json"))
@@ -794,6 +812,7 @@ async def bench(
     cloud_cameras=True,
     usb_inputs=None,
     settled_cloud=False,
+    external_workspace=None,
     execute=False,
     supervised=False,
     use_cli=False,
@@ -810,6 +829,10 @@ async def bench(
     confirm_raised=None,
     workspace=None,
 ):
+    if external_workspace and (not settled_cloud or selector != external_workspace):
+        raise ValueError(
+            "External workspace needs the selected stationary cloud camera"
+        )
     if settled_cloud or usb_inputs is not None:
         if (
             cloud_cameras != settled_cloud
@@ -879,6 +902,11 @@ async def bench(
     try:
         token = credentials(use_cli)
         async with RuaClient(CLOUD, robot=robot, bearer_token=token) as client:
+            startup_home = None
+            if execute and not resume_occupied and previous_return is None:
+                from .startup import startup_reset
+
+                startup_home = await startup_reset(client, station, reset, log)
             if settled_cloud:
                 from .settled import SettledCloud
 
@@ -918,6 +946,8 @@ async def bench(
                     driver=driver,
                     grasp_only=grasp_only,
                 )
+                session.startup_home = startup_home
+                session.external_workspace = external_workspace
                 session.watch_plate = watch_plate
                 session.previous_return = previous_return
                 session.app.upright = reset
