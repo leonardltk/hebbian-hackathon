@@ -105,6 +105,67 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
         )
         self.disable.assert_awaited_once_with(expected_revision=3)
 
+    async def register_samples(self, states, answer="REGISTER", height=0.012):
+        self.client.state.side_effect = states
+        self.answer.side_effect = iter(
+            [answer] if not isinstance(answer, list) else answer
+        )
+        self.register = AsyncMock()
+        with (
+            patch("throw_lab.placement.motion.Goals") as goals,
+            patch("asyncio.sleep", new_callable=AsyncMock),
+        ):
+            goals.return_value.position.return_value = (0, 0, height)
+            return await startup_reset(
+                self.client, self.station, None, self.log, register=self.register
+            )
+
+    async def test_registered_return_uses_only_disabled_samples(self):
+        self.disable.return_value = Bag(
+            completed=True,
+            record=Bag(
+                command_id="return",
+                phase=Bag(completion=Bag(finished_unix_nano="3")),
+                model_dump=Mock(return_value={}),
+            ),
+        )
+        states = [self.sample(1, True), self.sample(2, True)] + [
+            self.sample(i, command="return") for i in range(4, 8)
+        ]
+        for state in states[2:]:
+            state.arms[0].gripper_opening = 0.08
+        final, moved = await self.register_samples(states, ["RESET", "REGISTER"])
+        self.assertTrue(moved)
+        self.assertEqual(final.mode, ArmMode.disabled)
+        self.register.assert_awaited_once_with(states[-2].arms[0])
+        self.disable.assert_awaited_once_with(expected_revision=3)
+
+    async def test_changed_disabled_home_needs_confirmation_and_stability(self):
+        for kind in ("cancel", "raised", "drift", "command", "powered", "late"):
+            states = [self.sample(i) for i in range(1, 6)]
+            for state in states:
+                state.arms[0].gripper_opening = 0.08
+            if kind == "drift":
+                states[3].arms[0].measured_joints[0] = 0.02
+            if kind == "command":
+                states[2].arms[0].last_command.command_id = "new"
+            if kind == "powered":
+                states[2].arms[0].mode = ArmMode.holding
+            if kind == "late":
+                states[-1].arms[0].gripper_opening = 0.1
+            with self.subTest(kind=kind), self.assertRaises(Unobserved):
+                # Each launch writes to a separate evidence directory.
+                self.log = Journal(self.log.path.parent / kind)
+                await self.register_samples(
+                    states,
+                    "" if kind == "cancel" else "REGISTER",
+                    0.3 if kind == "raised" else 0.012,
+                )
+            if kind != "late":
+                self.register.assert_not_awaited()
+            self.assertFalse((self.log.path / "reset-home.json").exists())
+        self.disable.assert_not_awaited()
+
     async def test_never_resubmit_on_lost_reply(self):
         self.disable.side_effect = ConnectionError()
         with self.assertRaises(ConnectionError):

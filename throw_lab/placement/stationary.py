@@ -8,6 +8,16 @@ from ..trials.vision import Unobserved
 from .usb import HELPER, check_inputs, check_video, devices
 
 
+async def confirm_workspace(file):
+    print("Check both views and the actual workspace. Reference image", file)
+    print("Confirm empty jaws, clear paths and support at power-off. Stay at the stop.")
+    if input("Type START for one cycle, or Return to cancel > ").strip() != "START":
+        return False
+    print("Move hands clear of the keyboard and cameras. Checking the full view again.")
+    await asyncio.sleep(3)
+    return True
+
+
 def run_bench(args):
     import fcntl
     import sys
@@ -16,7 +26,7 @@ def run_bench(args):
     from .bench_images import WorkspaceReference
     from .bench_sdk import bench
     from .model_options import astra_key
-    from .operator_run import CONFIG, RUNS, confirm_raised, confirm_workspace, progress
+    from .operator_run import CONFIG, RUNS, confirm_raised, progress
     from .react import AstraLoop
     from .station import Registrations, Station
 
@@ -71,6 +81,26 @@ def run_bench(args):
             fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise SystemExit("Another placement launcher is active.") from None
+        if json.loads(CONFIG.read_bytes()) != config:
+            raise SystemExit("Bench settings changed. Restart the app.")
+        driver = AstraLoop(BENCH_MODEL, api_key=astra_key()) if args.start else None
+        if args.start and config["upright_reference"] is None:
+            from .home import prepare
+
+            try:
+                config, station, maps = asyncio.run(
+                    prepare(
+                        CONFIG,
+                        config,
+                        station,
+                        maps,
+                        output.with_name("home-" + output.name),
+                    )
+                )
+            except (Unobserved, ValueError, OSError, TimeoutError) as exc:
+                raise SystemExit(
+                    f"Startup stopped. {exc or type(exc).__name__}. Check RUA before restarting."
+                ) from None
         result = asyncio.run(
             bench(
                 station,
@@ -93,9 +123,7 @@ def run_bench(args):
                 use_cli=True,
                 maps=maps,
                 grasp_only=args.start,
-                driver=AstraLoop(BENCH_MODEL, api_key=astra_key())
-                if args.start
-                else None,
+                driver=driver,
                 preview=args.start or not args.cloud,
                 progress=progress,
                 rehearsal=RUNS / config["rehearsal"],

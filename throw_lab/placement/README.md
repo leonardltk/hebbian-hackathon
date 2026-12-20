@@ -37,7 +37,20 @@ For a powered hold, check the saved return pose, empty jaws, clearance and suppo
 This prompt also applies with `--supervised`.
 Ordinary disable opens the jaws, returns the arm and turns off torque.
 If the return is uncertain, inspect the arm and RUA before restarting.
-The app does not retry a return or learn a new home automatically.
+The app never retries a return.
+
+Open `Pick and Drop.command` without arguments for one guided cloud cycle.
+With a low home configured, the app displays the measured disabled pose and jaw opening.
+Type `REGISTER` only if the arm is supported, the jaws are empty, the paths are clear and you are at the local stop.
+The app accepts estimated tool heights from 0 to 50 mm above the base for low home registration.
+It checks advancing disabled feedback before and after registration.
+It records the measured pose for this run and reuses the station if the pose and jaw match.
+For a changed home, it rehearses both saved routes and normal returns in simulation before replacing the local station setting.
+A failed check leaves the previous setting in place.
+Keep your hands out of both views while Astra checks the workspace.
+After you type `START`, move your hands clear of the keyboard.
+If the full view changes, the app can check again twice while disabled.
+It keeps the original approved reference.
 
 A station with a rehearsed disabled start can set `upright_reference` to `null` to use the low home directly.
 Keep the matching rehearsal and station files together.
@@ -45,7 +58,7 @@ Keep the matching rehearsal and station files together.
 ### Run one supervised cycle without cloud capture timestamps
 
 Use this separate mode only at the bench with an operator at the local stop.
-The usual launcher still requires capture times.
+Continuous mode still requires capture times.
 With untimed cloud video, the app assumes the video delay is shorter than the stationary wait.
 The app waits 3.1 seconds, then checks three different, visually stable images from each cloud view used for a decision.
 It rejects slow requests, repeated wrist images, stalled overhead video and changes in the measured hold.
@@ -111,7 +124,7 @@ After the same preflight and bench checks, replace `--preflight` with `--start` 
 
 1. Confirm exclusive control, empty jaws, physical support and clear reset, pickup, carry and return paths.
    Remain at the local stop throughout continuous operation.
-2. For guided startup, run `./app start` or open `Pick and Drop.command` in the project root.
+2. For continuous operation, run `./app start` in the project root.
    Check the robot label, arm and adapter in Terminal.
 3. Check the camera names and the full workspace image from the read-only preflight.
    Check that the actual workspace and the reference image show clear paths.

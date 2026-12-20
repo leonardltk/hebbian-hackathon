@@ -13,7 +13,7 @@ from .journal import save
 from .station import same_start
 
 
-async def startup_reset(client, station, upright, log):
+async def startup_reset(client, station, upright, log, *, register=None):
     ident = station.identity
 
     async def idle():
@@ -63,12 +63,12 @@ async def startup_reset(client, station, upright, log):
     first = await read()
     save(log.path / "reset-start.json", first.model_dump(mode="json"))
     if first.mode == ArmMode.disabled:
-        if not at_home(first):
+        if not register and not at_home(first):
             raise Unobserved(
                 "Arm disabled away from the registered start. Check pose and empty jaws."
             )
         final = await read(stamp(first))
-        if not same_hold(first, final) or not at_home(final):
+        if not same_hold(first, final) or (not register and not at_home(final)):
             raise Unobserved("Disabled start changed during reset check")
         moved = False
     else:
@@ -92,6 +92,11 @@ async def startup_reset(client, station, upright, log):
         print(
             "Verify empty jaws, exclusive control, path clearance, support at power-off and local stop."
         )
+        from .motion import Goals
+
+        print(
+            f"Saved tool height above base {Goals().position(first.rest_pose)[2] * 1000:.0f} mm. Support the arm at that endpoint."
+        )
         print("Saved joints (rad)", first.rest_pose, flush=True)
         if (
             input("Type RESET to return, or press Return to cancel > ").strip()
@@ -113,11 +118,54 @@ async def startup_reset(client, station, upright, log):
             final.mode != ArmMode.disabled
             or command_id(final) != result.record.command_id
             or not SimpleDecisions.pose(first.rest_pose, final.measured_joints)
-            or not at_home(final)
+            or (not register and not at_home(final))
         ):
             raise Unobserved("Cannot match disabled feedback to the startup return")
         moved = True
     await idle()
+    if register:
+        from .motion import Goals
+
+        if not sys.stdin.isatty():
+            raise Unobserved("Registration needs a local operator")
+        height = Goals().position(final.measured_joints)[2]
+        print(
+            f"Disabled tool height above base {height * 1000:.0f} mm. Jaw opening {final.gripper_opening:.1%}."
+        )
+        print("Measured joints (rad)", final.measured_joints)
+        if not 0 <= height <= 0.05:
+            raise Unobserved(
+                "Outside the low home range (0 to 50 mm). Previous home retained."
+            )
+        print(
+            "Confirm supported low home, empty jaws, exclusive control, clear paths and local stop."
+        )
+        if (
+            input("Type REGISTER to use this start, or Return to cancel > ").strip()
+            != "REGISTER"
+        ):
+            raise Unobserved("Home registration cancelled")
+
+        async def stable(previous):
+            await asyncio.sleep(0.3)
+            sample = await read(stamp(previous))
+            if (
+                not same_hold(final, sample)
+                or any(
+                    abs(a - b) > 0.01
+                    for a, b in zip(
+                        final.measured_joints, sample.measured_joints, strict=True
+                    )
+                )
+                or abs(final.gripper_opening - sample.gripper_opening) > 0.005
+            ):
+                raise Unobserved("Disabled feedback changed during registration")
+            await idle()
+            return sample
+
+        measured = await stable(await stable(final))
+        await register(measured)
+        final = await stable(measured)
     save(log.path / "reset-home.json", final.model_dump(mode="json"))
     log.event("startup", "home_verified", moved=moved, command_id=command_id(final))
     print("Startup reset verified. Arm disabled at home.", flush=True)

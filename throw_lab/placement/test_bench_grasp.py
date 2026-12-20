@@ -178,6 +178,29 @@ class AutonomousChecks(unittest.IsolatedAsyncioTestCase):
                     await app.authorize_start(object())
         app.tools.choose.assert_not_awaited()
 
+    async def test_changed_workspace_only_retries_twice_while_disabled(self):
+        app = BenchPlacement.__new__(BenchPlacement)
+        app.grasp_only = True
+        app.ctrl = Bag(stage="preflight", act=AsyncMock())
+        app.log = Mock()
+        app.target = object()
+        app.camera = Bag(settled_wrist=True)
+
+        async def changed(stage):
+            app.workspace_changed = True
+            app.start_pills = ()
+            return app.target
+
+        app.fixed = changed
+        with self.assertRaises(Unobserved):
+            await app.authorize_start(Bag(mode=Bag(value="holding")))
+        disabled = Bag(mode=Bag(value="disabled"))
+        for _ in range(2):
+            self.assertFalse(await app.authorize_start(disabled))
+        with self.assertRaisesRegex(Unobserved, "full camera view"):
+            await app.authorize_start(disabled)
+        app.ctrl.act.assert_not_awaited()
+
     async def test_idle_observations_spend_no_call_and_do_not_start_jobs(self):
         app = BenchPlacement.__new__(BenchPlacement)
         app.grasp_only = True

@@ -279,6 +279,7 @@ class BenchPlacement(DecisionLoop):
         self.ctrl.feedback = state
         if self.grasp_only:
             previous = self.target
+            self.workspace_changed = False
             first = await self.fixed("start_confirmed")
             initial_pills = self.start_pills
             current = await self.fixed("start_confirmed")
@@ -286,6 +287,28 @@ class BenchPlacement(DecisionLoop):
             visible = stable_centers(initial_pills, self.start_pills)
             if not visible:
                 if not watch_plate:
+                    if (
+                        self.workspace_changed
+                        and getattr(self.camera, "settled_wrist", False) is True
+                        and state.mode.value == "disabled"
+                    ):
+                        retries = getattr(self, "workspace_retries", 0)
+                        if retries >= 2:
+                            raise Unobserved(
+                                "The full camera view still differs from the approved view. Check the keyboard and bench."
+                            )
+                        self.workspace_retries = retries + 1
+                        print(
+                            "Workspace changed. Keep hands clear. Rechecking before motion.",
+                            flush=True,
+                        )
+                        self.log.event(
+                            "preflight",
+                            "workspace_retry",
+                            attempt=retries + 1,
+                            motion_requested=False,
+                        )
+                        return False
                     raise Unobserved("Need a stable capsule on the workspace plate")
                 self.log.event(
                     "preflight", "waiting_for_pill", motion_requested=False, local=True
@@ -652,6 +675,7 @@ class BenchPlacement(DecisionLoop):
                     ):
                         self.start_pills = workspace_pills(image, patch)
                     else:
+                        self.workspace_changed = True
                         self.log.event(
                             stage, "workspace_changed", motion_requested=False
                         )
