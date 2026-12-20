@@ -11,4 +11,5 @@ package = false
 sim = [
     "mujoco==4.1.0",
     "numpy>=2",
+    "pillow==13.0.0",
 ]

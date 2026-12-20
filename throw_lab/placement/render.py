@@ -11,6 +11,7 @@ import numpy as np
 from ..physics import make_model
 from ..trials.vision import Camera
 from .sensors import Frame, TaskGeometry
+from .wrist_camera import FOVY_DEG, MOUNT_POSITION, MOUNT_XYAXES, calibration, metadata
 
 VIEWS = {
     "overhead": (90, -90),
@@ -20,10 +21,50 @@ VIEWS = {
 }
 
 
-def fixture(geometry: TaskGeometry, plate_xy: tuple[float, float]):
+def fixture(
+    geometry: TaskGeometry,
+    plate_xy: tuple[float, float],
+    *,
+    multiple=False,
+    distractors=False,
+    occluded=False,
+    clustered=False,
+):
+    extra = (
+        ("other", "third")
+        if clustered
+        else (("other",) if multiple or distractors else ())
+    )
+
     def install(world):
+        for parent in world.iter():
+            site = parent.find("site[@name='gripper_frame']")
+            if site is not None:
+                mount = ET.SubElement(
+                    parent,
+                    "body",
+                    name="wrist_camera_mount",
+                    pos=site.get("pos"),
+                    quat=site.get("quat"),
+                )
+                ET.SubElement(
+                    mount,
+                    "camera",
+                    name="wrist_closeup",
+                    mode="fixed",
+                    pos=" ".join(map(str, MOUNT_POSITION)),
+                    xyaxes=" ".join(map(str, MOUNT_XYAXES)),
+                    fovy=str(FOVY_DEG),
+                )
+                break
         pill = world.find(".//geom[@name='pill']")
         pill.set("size", f"{geometry.radius} {geometry.half_length - geometry.radius}")
+        for suffix in extra:
+            other = copy.deepcopy(world.find("body[@name='prop']"))
+            other.set("name", f"prop_{suffix}")
+            other.find("freejoint").set("name", f"free_{suffix}")
+            other.find("geom").set("name", f"pill_{suffix}")
+            world.append(other)
         plate_z = geometry.support_z / 2
         ET.SubElement(
             world,
@@ -33,8 +74,22 @@ def fixture(geometry: TaskGeometry, plate_xy: tuple[float, float]):
             size=f"{geometry.plate_radius} {plate_z}",
             pos=f"{plate_xy[0]} {plate_xy[1]} {plate_z}",
         )
+        if occluded:
+            # An opaque crossbar hides one end without touching the capsule.
+            ET.SubElement(
+                world,
+                "geom",
+                name="occluder",
+                type="box",
+                size="0.006 0.025 0.002",
+                pos="0.23148 0.02036 0.0295",
+                rgba="0.55 0.57 0.60 1",
+            )
 
-    model = make_model(configure_world=install)
+    model = make_model(
+        configure_world=install,
+        extra_free_joints=tuple(f"free_{suffix}" for suffix in extra),
+    )
     if not (
         math.isclose(model.geom("bottom").size[0], geometry.floor_radius)
         and math.isclose(model.geom("rim0").size[2] * 2, geometry.rim_z)
@@ -49,6 +104,8 @@ def fixture(geometry: TaskGeometry, plate_xy: tuple[float, float]):
     model.geom("table").rgba[:] = [0.91, 0.91, 0.88, 1]
     model.geom("support").rgba[:] = [0.58, 0.23, 0.75, 1]
     model.geom("pill").rgba[:] = [0.42, 0.16, 0.05, 1]
+    for suffix in extra:
+        model.geom(f"pill_{suffix}").rgba[:] = model.geom("pill").rgba
     # A translucent side lets the lateral views observe a pill at the bottom.
     model.geom_rgba[model.geom_bodyid == model.body("target").id] = [
         0.46,
@@ -147,6 +204,37 @@ class RenderRig:
                 self.plant.check()
                 await asyncio.sleep(0.005)
         return self.expose(*snapshot)
+
+    async def wrist_closeup(self, after_ns, xy):
+        """Render a newer plant exposure from the fixed, moving wrist mount."""
+        async with asyncio.timeout(3):
+            while True:
+                with self.plant.lock:
+                    data = self.plant.data
+                    stamp = round(data.time * 1e9)
+                    if stamp > after_ns:
+                        qpos, target = data.qpos.copy(), data.mocap_pos[0].copy()
+                        break
+                self.plant.check()
+                await asyncio.sleep(0.005)
+        return self.expose_wrist(stamp, qpos, target, xy)
+
+    def expose_wrist(self, stamp, qpos, target, xy):
+        """Render the wrist exposure for an explicit plant snapshot."""
+        self.data.qpos[:] = qpos
+        self.data.mocap_pos[0] = target
+        mj.mj_forward(self.model, self.data)
+        self.renderer.update_scene(self.data, camera="wrist_closeup")
+        image = self.renderer.render().copy()
+        camera = calibration(self.model, self.data)
+        details = metadata(
+            camera,
+            self.calibration["overhead"],
+            xy,
+            self.geometry.support_z + self.geometry.radius,
+            stamp,
+        )
+        return stamp, image, details
 
     def close(self):
         self.renderer.close()

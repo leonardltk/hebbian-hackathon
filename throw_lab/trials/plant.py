@@ -71,12 +71,13 @@ class Plant:
             for i, mesh in enumerate(m.geom_dataid)
             if mesh >= 0 and m.mesh(mesh).name in ("fixed_finger", "moving_finger")
         }
-        if len(self.fingers) != 2 or m.body("prop").id != m.nbody - 1:
+        prop = m.body("prop").id
+        if len(self.fingers) != 2 or m.geom_bodyid[self.pill] != prop:
             raise ValueError("Expected the soft gripper with a free capsule")
         if not (0 < conditions.mass <= 0.01 and 0 < conditions.friction <= 3.0):
             raise ValueError("Invalid capsule mass or sliding friction")
-        m.body_inertia[-1] *= conditions.mass / m.body_mass[-1]
-        m.body_mass[-1] = conditions.mass
+        m.body_inertia[prop] *= conditions.mass / m.body_mass[prop]
+        m.body_mass[prop] = conditions.mass
         m.geom_friction[self.pill, 0] = conditions.friction
         mj.mj_setConst(m, mj.MjData(m))
         self.delay = float(m.numeric("command_delay_seconds").data[0])

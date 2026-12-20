@@ -190,9 +190,13 @@ async def simulator(plant, output):
                                 await asyncio.sleep(0.02)
                         yield client
                     finally:
-                        disabled = await arm.disable(immediately=True)
-                        if not disabled.completed:
-                            raise RuntimeError(f"Simulator disable failed: {disabled}")
+                        # A placement rehearsal can exercise a normal return itself.
+                        if (await arm.state()).mode != ArmMode.disabled:
+                            disabled = await arm.disable(immediately=True)
+                            if not disabled.completed:
+                                raise RuntimeError(
+                                    f"Simulator disable failed: {disabled}"
+                                )
         finally:
             if process.returncode is None:
                 process.terminate()

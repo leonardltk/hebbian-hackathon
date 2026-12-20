@@ -16,8 +16,9 @@ def save(path: Path, value):
 
 
 class Journal:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, progress=None):
         path.mkdir(parents=True, exist_ok=False, mode=0o700)
+        self.progress = progress
         self.path = path
         self.start = time.monotonic()
         self.counts = Counter()
@@ -38,6 +39,7 @@ class Journal:
         self.models = []
         self.hold_ns = 0
         self.last_id = None
+        self.last_job_id = None
         self.interrupted = False
 
     def append(self, file, fields, *, sync=False):
@@ -54,6 +56,8 @@ class Journal:
 
     def event(self, stage, kind, **fields):
         self.counts[kind] += 1
+        if kind == "accepted":
+            self.last_job_id = fields["job_id"]
         if kind == "verified":
             self.seconds["execution"] += fields["execution_s"]
             self.seconds["settling"] += fields["verification_s"]
@@ -70,8 +74,23 @@ class Journal:
         self.append(
             "events.jsonl",
             dict(stage=stage, event=kind, **fields),
-            sync=kind in ("submission", "accepted", "verified", "result"),
+            sync=kind
+            in (
+                "submission",
+                "accepted",
+                "verified",
+                "result",
+                "power_request",
+                "power_outcome",
+                "feedback_gap",
+                "feedback_reconciled",
+                "feedback_unresolved",
+                "wait_interrupted",
+                "session_refused",
+            ),
         )
+        if self.progress:
+            self.progress(stage, kind, fields)
 
     def record(self, stage, run):
         self.append(
@@ -117,7 +136,13 @@ class Journal:
             "jobs": self.counts["accepted"],
             "verified_jobs": self.counts["verified"],
             "retries": 0,
-            "feedback_interruptions": self.counts["wait_interrupted"],
+            "feedback_interruptions": self.counts["feedback_gap"]
+            + self.counts["wait_interrupted"]
+            - self.counts["wait_reconciled"],
+            "feedback_recoveries": self.counts["feedback_reconciled"],
+            "interrupted_job_waits": self.counts["wait_interrupted"],
+            "session_refusals": self.counts["session_refused"],
+            "plate_waits": self.counts["waiting_for_pill"],
             "captures": self.counts["capture"],
             "reviews": self.counts["advice"],
             "runtime_models": self.models,

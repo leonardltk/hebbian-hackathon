@@ -1,7 +1,7 @@
 """Optional image adviser without robot tools or motion authority.
 
-Images must be uint8 RGB arrays. Only an image named ``overhead`` can
-support an image-axis estimate. Candidate indices refer to the list in
+Images must be uint8 RGB arrays. An axis is measured in the designated
+overhead or wrist image. Candidate indices refer to the list in
 ``context['candidates']``. The caller must independently verify advice.
 Model-authored summaries are for restricted audit records, not operator logs.
 """
@@ -47,7 +47,8 @@ Use reobserve for ambiguity or missing visual evidence, and stop for an exceptio
 that requires operator review. Never invent camera calibration, object world
 coordinates, grip force, physical retention or successful task completion.
 For orientation, axis_deg is clockwise from image right, modulo 180 degrees.
-Return it only if the supplied image is explicitly named overhead. Otherwise null.
+Use the overhead image unless context.axis_view explicitly selects wrist.
+If the designated view is missing, return null. Never infer a world heading.
 candidate_index is zero-based in context.candidates. Return null if none is clear.
 Non-confirm decisions must have null axis_deg and candidate_index.
 Keep summary brief and grounded in visible evidence, without speculative causes.
@@ -84,11 +85,12 @@ def _png_data_url(rgb: np.ndarray) -> str:
 
 
 class AstraAdviser:
-    def __init__(self, model: str = "gpt-6.3-astra", *, client=None):
+    def __init__(self, model: str = "gpt-6.3-astra", *, client=None, api_key=None):
         if not isinstance(model, str) or not model.strip():
             raise ValueError("A model identifier is required.")
         self.model = model
         self._client = client
+        self._credentials = {"api_key": api_key} if api_key is not None else {}
 
     async def review(
         self, reason: str, context: dict, images: dict[str, np.ndarray]
@@ -136,7 +138,9 @@ class AstraAdviser:
                 "timeout": 45,
             }
             if self._client is None:
-                async with AsyncOpenAI(max_retries=0, timeout=45) as client:
+                async with AsyncOpenAI(
+                    max_retries=0, timeout=45, **self._credentials
+                ) as client:
                     response = await client.responses.parse(**request)
             else:
                 client = self._client.with_options(max_retries=0)
@@ -167,8 +171,11 @@ class AstraAdviser:
             review = _Review.model_validate(parsed)
             if not review.summary.strip():
                 raise ValueError("Empty summary.")
-            if review.axis_deg is not None and "overhead" not in images:
-                raise ValueError("Axis estimate needs an overhead image.")
+            axis_view = context.get("axis_view", "overhead")
+            if review.axis_deg is not None and (
+                axis_view not in ("overhead", "wrist") or axis_view not in images
+            ):
+                raise ValueError("Axis estimate needs the designated image.")
             if review.candidate_index is not None:
                 candidates = context.get("candidates")
                 if not isinstance(candidates, list) or review.candidate_index >= len(

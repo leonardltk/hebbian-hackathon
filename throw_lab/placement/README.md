@@ -1,9 +1,78 @@
 # Camera-guided pick-and-drop
 
-Run one stationary placement with the SO-101 in MuJoCo.
-The application reads calibrated RGB images and joint feedback.
-RUA plans and executes each SDK job on a private simulator.
-The application runs without a Codex session.
+The standalone app uses RUA for arm feedback and motion and GPT-6.3 Astra for task decisions.
+The bench launcher runs supervised physical cycles.
+The simulator runs a single placement on a private MuJoCo plant.
+Neither mode needs a Codex session.
+
+## Run the supervised bench app
+
+Use the configured Mac at the bench.
+The launcher reads the station, reviewed starting pose and upright reference from `.local/placement-bench.json`.
+It needs the signed-in RUA CLI and a server-side `OPENAI_API_KEY`.
+The app selects the station's wrist camera and the other physical camera on the same RUA Cloud robot.
+If the robot has multiple workspace cameras, set `workspace_camera` to the exact RUA name in the local configuration.
+The launcher ignores the old `usb` setting and never opens a Mac camera.
+The workspace view must still match the recorded landmarks and aspect ratio.
+If the mount or crop changed, register the new view before use.
+Keep the recorded station files, camera images, credentials and run logs local.
+Only one launcher can wait for a camera or run a cycle in this checkout.
+
+To rebuild the optional cloud preview, close the app and compile the Swift file from the project root.
+This command builds the helper without opening a camera.
+
+```sh
+swiftc -module-cache-path "$PWD/.local/swift-module-cache" -O \
+  throw_lab/placement/CloudPreview.swift -o .local/placement-cloud-preview
+```
+
+### Start continuous operation
+
+1. Confirm exclusive control, empty jaws, physical support and clear reset, pickup, carry and return paths.
+   Remain at the local stop throughout continuous operation.
+2. Open `Pick and Drop.command` in the project root.
+   Check the robot label, arm and adapter in Terminal.
+3. Enter `START` and press Return.
+   Terminal displays both camera names after discovery.
+   The app waits for fresh RUA Cloud observations and sends the workspace crop and wrist view to Astra.
+4. If the app prompts for `UPRIGHT`, check that the raised return path is clear and the arm has support when power turns off there.
+   Enter `UPRIGHT` and press Return only if both conditions hold.
+   Press Return without typing to leave motion locked.
+
+The upright reset uses the five measured joint angles from the selected reference.
+The reference tool height is about 527 mm in the arm base frame.
+If the arm already matches the reference, the app skips the move.
+RUA measurements and Astra's camera review must confirm the upright pose before the survey.
+RUA saves the pose at enable for its normal return.
+The reset leaves that saved pose unchanged.
+
+After a verified placement and normal return, the app waits for Astra to confirm another pill on the purple plate.
+The cup can already contain pills.
+Each wait decision starts a five-second pause before the next observation and API request.
+The app can start another cycle automatically.
+
+To exit the app, press Control-C in Terminal.
+An accepted RUA job can continue after the app disconnects.
+Check the job and power state in RUA before approaching the arm.
+
+## Interpret recovery and run logs
+
+Each cycle has its own directory under `artifacts/trials/placement-01/standalone/`.
+Use `events.jsonl` for the timeline, `jobs.jsonl` for controller outcomes and `result.json` for the cycle summary.
+Keep the run ID when investigating a lost reply.
+
+- `cloud_cameras` records the selected wrist and workspace camera names.
+- `camera_wait` reports unavailable cloud feeds or stalled workspace timestamps.
+  The app waits for fresh images from the same source.
+- `feedback_gap` pauses new commands.
+  The app waits for advancing RUA timestamps and a matched wrist observation without an overall deadline.
+  If the job waiter disconnects, the app checks the accepted job by ID.
+- `feedback_reconciled` records successful observation recovery.
+  During an active task, Astra reviews fresh wrist and secondary images before the app can continue.
+  An initial read can recover before the first Astra call.
+- `Motion locked` requires operator review.
+  The app never repeats an accepted command because of a missing reply.
+  A changed session, a controller stop or an unknown outcome prevents automatic continuation.
 
 ## Prepare the simulator
 
@@ -70,15 +139,51 @@ A disconnect does not cancel an accepted job.
 For a rejected continuous path, the shared job code can split the required stops and compile a preview.
 Changes to a release require a separate review before execution.
 
-## Optional Astra review
+## Choose a simulation driver
 
-Local mode makes no API requests.
-To request image review, export `OPENAI_API_KEY` in your shell and select the adviser explicitly.
-This sends selected simulated views and decision context to OpenAI.
+The simulator uses local decisions by default.
+To use Astra, set `OPENAI_API_KEY` in your shell or in the ignored `.env.local` file.
+The application sends simulated views and task context to OpenAI.
+
+Use `--driver astra-grasp` for at most one Astra request per placement.
+The application locates the cup and pill locally.
+If acquisition fails, the application tries one fresh observation before it stops.
+It makes no request without an eligible candidate.
+
+```sh
+.venv/bin/python -m throw_lab.placement simulate --driver astra-grasp \
+    --output artifacts/placement-grasp-01
+```
+
+Astra receives the overhead image and candidate centers.
+For a single candidate, it also receives an enlarged crop of the same exposure.
+The application withholds its measured angle and world heading.
+Astra selects a candidate and reports its image axis, or stops the attempt.
+Before motion, the application checks the axis and looks for the same pill in a new exposure.
+It checks the lift, retention, target movement and landing locally.
+A failed review stops the attempt without a second request.
+
+To compare the two Astra drivers, run the nine fixed cases in separate directories.
+The full driver (`astra`) requests a decision at each task and can make extra calls after a reobservation or target movement.
+Both commands use a private MuJoCo simulator.
+
+```sh
+.venv/bin/python -m throw_lab.placement.checks --driver astra-grasp \
+    --output artifacts/placement-checks-grasp-01
+.venv/bin/python -m throw_lab.placement.checks --driver astra \
+    --output artifacts/placement-checks-astra-01
+```
+
+Compare `calls`, `inference_s`, `through_shutdown_s`, `outcome` and `contained` for each case in `summary.json`.
+A passing check can mean that the arm correctly stopped before release.
+
+## Optional Astra adviser
+
+Use `--adviser astra` with the local driver for separate image reviews during placement.
 The application requests structured output and disables response storage and automatic retries.
 The model receives no robot tools.
 It can select an observed candidate, report an image axis, request a new view or stop the sequence.
-The application validates the response against the measurements before continuing.
+The application checks the response against the measurements before continuing.
 
 ```sh
 .venv/bin/python -m throw_lab.placement simulate --adviser astra \

@@ -173,6 +173,15 @@ class AdviserTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(advice.decision, "stop")
 
+    async def test_wrist_axis_requires_explicit_image_frame(self):
+        for name, expected in (("wrist", "confirm"), ("side", "stop")):
+            advice = await AstraAdviser(client=FakeClient()).review(
+                "Estimate the image axis.",
+                dict(self.context, axis_view=name),
+                {name: self.image},
+            )
+            self.assertEqual(advice.decision, expected)
+
     async def test_nonfinite_context_and_invalid_images_make_no_request(self):
         for image in (
             np.zeros((2, 3, 3)),

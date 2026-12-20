@@ -95,7 +95,11 @@ class DecisionTests(unittest.TestCase):
             self.assertIsNone(self.rules.crossing_error(bad, self.target))
 
     def test_rim_uncertainty_and_observed_miss(self):
-        for distance, expected in [(0.039, Outcome.UNKNOWN), (0.08, Outcome.MISSED)]:
+        for distance, expected in [
+            (0.03162, Outcome.UNKNOWN),
+            (0.039, Outcome.UNKNOWN),
+            (0.08, Outcome.MISSED),
+        ]:
             p = (self.target[0] + distance, self.target[1], 0.009)
             rows = [Sample(s.stamp_ns, p, self.target) for s in self.inside]
             self.assertEqual(self.rules.landing(rows, self.target), expected)

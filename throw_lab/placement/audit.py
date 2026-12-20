@@ -18,6 +18,8 @@ from .sensors import Frame, TaskGeometry
 def check_cycles(samples, cycles):
     """Match complete, consecutive command/feedback pairs, including stationary holds."""
     trace = np.asarray([row[2] + row[3] for row in cycles])
+    if len(samples) == 0:
+        return None
     require(len(samples) > 0 and len(trace) >= len(samples), "No complete samples")
     require(
         np.allclose(np.diff(samples[:, 0]), 0.020, atol=1e-9, rtol=0),
@@ -149,6 +151,14 @@ def check_images(folder, events, config, result):
     samples = []
     flight = []
     for e in events:
+        if e["event"] == "selection":
+            views = see.candidates(frame(e["stamp_ns"]))
+            selected = views[e["candidate_index"]]
+            require(
+                np.allclose(selected.xy, e["xy_m"], atol=1e-8, rtol=0),
+                "Replayed selection differs",
+            )
+            see.track_selected(views, selected)
         if e["event"] != "objects":
             continue
         f = frame(e["stamp_ns"])
@@ -200,8 +210,12 @@ def audit(folder):
     with np.load(folder / "truth.npz") as truth:
         samples = truth["commands"]
         rows = truth["physics"]
+        pills = truth.get("pills", None)
+        support = truth.get("support", None)
+        rest = truth.get("distractor_rest", None)
     first = check_cycles(samples, cycles)
     stages = check_jobs(folder, events, cycles)
+    require(len(samples) > 0 or not stages, "Jobs have no plant command samples")
     images = check_images(folder, events, config, result)
     require(
         len(stages) == result["jobs"] == result["verified_jobs"]
@@ -225,6 +239,117 @@ def audit(folder):
             "release" not in stages and not rows[-1, 10],
             "Grasp loss did not stop release",
         )
+    case_data = {}
+    fixture = json.loads((folder / "fixture.json").read_text())
+    if fixture["case"] in ("multiple", "distractors"):
+        selections = [e for e in events if e["event"] == "selection"]
+        require(
+            len(selections) <= 1 and pills is not None and len(pills) == 2,
+            "Missing two-object evidence",
+        )
+        selected = 0
+        selection_matches = False
+        if selections:
+            selection = selections[0]
+            distances = np.linalg.norm(pills[:, 0, 1:3] - selection["xy_m"], axis=1)
+            selected = int(np.argmin(distances))
+            selection_matches = bool(distances[selected] < 0.005)
+            require(
+                selection_matches and np.array_equal(rows, pills[selected]),
+                "Selected object does not match physics evidence",
+            )
+        else:
+            require(
+                not stages and not result["pick_verified"],
+                "Motion has no object selection evidence",
+            )
+        other = pills[1 - selected]
+        other_support = bool(len(support) >= 150 and support[-150:, 1 - selected].all())
+        other_lifted = bool(((other[:, 3] > 0.04) & (other[:, 10] > 0)).any())
+        case_data = {
+            "selected_pill": ("pill", "pill_other")[selected],
+            "selection_matches_initial": selection_matches,
+            "selected_contained": settled,
+            "unselected_on_support": other_support,
+            "unselected_lifted": other_lifted,
+            "unselected_contained": bool(len(other) >= 150 and other[-150:, 11].all()),
+        }
+        if fixture["case"] == "distractors":
+            require(
+                selected == 0 and rest is not None, "Missing table distractor evidence"
+            )
+            other_support = bool(len(rest) >= 150 and rest[-150:].all())
+            case_data["distractor_on_table"] = other_support
+            case_data["distractor_displacement_m"] = float(
+                np.linalg.norm(other[-1, 1:3] - other[0, 1:3])
+            )
+            require(
+                case_data["distractor_displacement_m"] < 0.003, "Table distractor moved"
+            )
+        require(
+            result["outcome"] != Outcome.PLACED
+            or (
+                other_support
+                and not other_lifted
+                and not case_data["unselected_contained"]
+            ),
+            "Placement disturbed the unselected pill",
+        )
+    elif fixture["case"] == "occluded":
+        require(
+            not stages
+            and not result["pick_verified"]
+            and not result["committed_target_m"],
+            "Occluded view allowed motion",
+        )
+        require(
+            not any(
+                e["event"] in ("request", "submission", "accepted", "commit")
+                for e in events
+            ),
+            "Submission after occlusion",
+        )
+    elif fixture["case"] == "during_inference":
+        injections = [e for e in events if e["event"] == "disturbance"]
+        starts = [
+            e
+            for e in events
+            if e["event"] == "inference_start" and e.get("task") == "pick_and_verify"
+        ]
+        ends = [
+            e
+            for e in events
+            if e["event"] == "inference_end" and e.get("task") == "pick_and_verify"
+        ]
+        injected = len(injections) == len(starts) == len(ends) == 1
+        inside = (
+            injected
+            and starts[0]["unix_ns"] < injections[0]["unix_ns"] < ends[0]["unix_ns"]
+        )
+        after = [
+            e for e in events if injected and e["unix_ns"] > injections[0]["unix_ns"]
+        ]
+        case_data = {
+            "injected": injected,
+            "injected_during_selection": bool(inside),
+            "motion_submissions_after_injection": sum(
+                e["event"] == "submission" for e in after
+            ),
+            "confirmation_after_injection": any(
+                e["event"] == "capture" and e["stage"] == "locate_confirm"
+                for e in after
+            ),
+            "inference_kind": "local_observation_gap"
+            if starts and starts[0].get("local")
+            else "model",
+        }
+        require(
+            not inside
+            or not any(
+                e["event"] in ("request", "submission", "accepted") for e in after
+            ),
+            "Motion followed the stale selection",
+        )
     times = list(stages.values())
     return {
         "jobs": len(stages),
@@ -235,6 +360,7 @@ def audit(folder):
         "job_interval_s": (times[-1][1] - times[0][0]) * 1e-9 if times else None,
         "execution_s": sum((b - a) * 1e-9 for a, b in times),
         "outcome": result["outcome"],
+        "case_data": case_data,
     }
 
 

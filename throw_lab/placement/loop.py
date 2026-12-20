@@ -3,7 +3,10 @@
 import hashlib
 import json
 import math
-from dataclasses import asdict
+from contextlib import contextmanager
+from dataclasses import asdict, replace
+
+import numpy as np
 
 from ..trials.vision import Unobserved
 from .adviser import AstraAdviser
@@ -11,7 +14,23 @@ from .controller import Controller
 from .decisions import Correction, Outcome, Sample, SimpleDecisions
 from .journal import save
 from .motion import move
-from .perception import Perception
+from .perception import PartialView, Perception
+from .task_tools import TaskTools
+
+
+def clearances(geometry, views):
+    """Conservative capsule clearance, in metres, from image measurements."""
+    return [
+        min(
+            [geometry.plate_radius - math.dist(v.xy, v.plate_xy) - geometry.half_length]
+            + [
+                math.dist(v.xy, other.xy) - 2 * geometry.half_length
+                for other in views
+                if other is not v
+            ]
+        )
+        for v in views
+    ]
 
 
 def calibration(rig, mount, arm_name):
@@ -31,40 +50,14 @@ def calibration(rig, mount, arm_name):
     return key, data
 
 
-class Placement:
-    def __init__(
-        self,
-        controller: Controller,
-        *,
-        adviser: AstraAdviser | None = None,
-        memory: Correction | None = None,
-    ):
-        self.ctrl = c = controller
-        self.rig = c.rig
-        self.log = c.log
+class DecisionLoop:
+    """Session-independent checks, optional advice and verified job recovery."""
+
+    def __init__(self, controller, adviser=None):
+        self.ctrl = controller
+        self.log = controller.log
         self.adviser = adviser
         self.review_stopped = False
-        self.checks = SimpleDecisions(c.rig.geometry)
-        self.see = Perception(c.rig.calibration, c.rig.geometry)
-        key, setup = calibration(c.rig, c.mount, c.arm.name)
-        self.memory = memory or Correction(key)
-        if self.memory.calibration != key:
-            raise ValueError("Correction belongs to another arm or calibration")
-        self.picked = False
-        self.failure = Outcome.UNKNOWN
-        self.committed = None
-        self.error = None
-        self.crossing = None
-        save(self.log.path / "calibration.json", dict(id=key, **setup))
-        self.log.event(
-            "setup",
-            "start",
-            frame="arm_base_xyz_z_up",
-            units="m, rad, normalized jaw, pixel edges",
-            uncertainty="No physical uncertainty calibration. Image estimates and tool FK are separate.",
-            adviser=adviser.model if adviser else None,
-            memory=asdict(self.memory),
-        )
 
     def require(self, check, condition, **measurements):
         self.log.event(
@@ -95,14 +88,274 @@ class Placement:
         )
         return advice
 
+    async def step(self, name, action):
+        frame = await self.ctrl.act(name, action)
+        if self.ctrl.reconcile:
+            advice = await self.review(
+                "Review a recovered job. Confirm if a new observation is appropriate.",
+                {"stage": name, "job": "completed", "held": True},
+                frame,
+            )
+            if advice and advice.decision == "stop":
+                raise Unobserved("Recovery review requested a stop")
+            frame = await self.ctrl.observe(name + "_reobserved")
+            self.ctrl.reconcile = False
+            self.log.event(
+                name, "reconciled", stamp_ns=frame.stamp_ns, resubmitted=False
+            )
+        return frame
+
+
+class Placement(DecisionLoop):
+    def __init__(
+        self,
+        controller: Controller,
+        *,
+        adviser: AstraAdviser | None = None,
+        memory: Correction | None = None,
+        driver=None,
+        grasp_only=False,
+    ):
+        if grasp_only and (driver is None or adviser is not None):
+            raise ValueError("One-call selection requires a driver and no adviser")
+        super().__init__(controller, adviser)
+        c = self.ctrl
+        self.rig = c.rig
+        self.checks = SimpleDecisions(c.rig.geometry)
+        self.see = Perception(c.rig.calibration, c.rig.geometry)
+        self.tools = TaskTools(driver, self.log, simulation=True)
+        self.tools.grasp_only = grasp_only
+        self.grasp_only = grasp_only
+        self.full_driver = driver is not None and not grasp_only
+        key, setup = calibration(c.rig, c.mount, c.arm.name)
+        self.memory = memory or Correction(key)
+        if self.memory.calibration != key:
+            raise ValueError("Correction belongs to another arm or calibration")
+        self.picked = False
+        self.failure = Outcome.UNKNOWN
+        self.committed = None
+        self.error = None
+        self.crossing = None
+        save(self.log.path / "calibration.json", dict(id=key, **setup))
+        self.log.event(
+            "setup",
+            "start",
+            frame="arm_base_xyz_z_up",
+            units="m, rad, normalized jaw, pixel edges",
+            uncertainty="No physical uncertainty calibration. Image estimates and tool FK are separate.",
+            adviser=adviser.model if adviser else None,
+            driver=driver.model if driver else None,
+            grasp_only=grasp_only,
+            memory=asdict(self.memory),
+        )
+
+    @contextmanager
+    def selection_window(self):
+        fields = {
+            "task": "pick_and_verify",
+            "local": not (self.tools.driver or self.adviser),
+        }
+        self.log.event("locate", "inference_start", **fields)
+        try:
+            yield
+        finally:
+            self.log.event("locate", "inference_end", **fields)
+
+    async def select_grasp(self, frame, views, cup):
+        """Request one independent image measurement."""
+        # Never send the measured axis or heading, including through task history.
+        self.tools.completed("survey_cup", cup_m=cup, stamp_ns=frame.stamp_ns)
+        self.tools.completed("locate_pill", count=len(views), stamp_ns=frame.stamp_ns)
+        image = frame.images["overhead"]
+        images = {"overhead": image}
+        # The nominal capsule spans about 24 pixels. Enlarge the same exposure
+        # without rotating it or changing the aspect ratio.
+        xs, ys = zip(*(v.center_px for v in views), strict=True)
+        crop = image[
+            max(0, round(min(ys)) - 48) : round(max(ys)) + 48,
+            max(0, round(min(xs)) - 48) : round(max(xs)) + 48,
+        ]
+        images["overhead_detail"] = crop.repeat(4, axis=0).repeat(4, axis=1)
+        with self.selection_window():
+            choice = await self.tools.choose(
+                self.ctrl.stage,
+                "select_candidate"
+                if self.tools.benchmark == "astra-split"
+                else "pick_and_verify",
+                {
+                    "candidates": [{"center_px": v.center_px} for v in views],
+                    "axis_view": "overhead",
+                    "simulated": True,
+                },
+                images=images,
+                alternatives=(),
+            )
+        if self.tools.benchmark and not any(isinstance(v, PartialView) for v in views):
+            choice = await self.benchmark_orientation(frame, views, choice)
+        return choice
+
+    async def benchmark_orientation(self, frame, views, choice):
+        """Optional second request for simulation benchmarks only."""
+        from .wrist_camera import axis_to_overhead
+
+        idx = choice.candidate_index
+        self.require("Valid pill selection", type(idx) is int and 0 <= idx < len(views))
+        view = views[idx]
+        self.require(
+            "Clearance before close-up", clearances(self.rig.geometry, views)[idx] > 0
+        )
+        if self.tools.benchmark == "astra-adaptive":
+            self.selected_view(views, choice)
+            error = abs(math.remainder(view.image_axis_deg - choice.axis_deg, 180))
+            if len(views) == 1 and error <= 6:
+                return choice
+        fresh = await self.ctrl.observe("before_wrist")
+        current = self.see.candidates(fresh)
+        matches = [
+            candidate
+            for candidate in current
+            if math.dist(view.xy, candidate.xy) < 0.003
+            and self.checks.same_axis(view.image_axis_deg, candidate.image_axis_deg)
+        ]
+        self.require(
+            "Unchanged selected capsule before wrist measurement",
+            fresh.stamp_ns > frame.stamp_ns
+            and len(matches) == 1
+            and len(current) == len(views)
+            and clearances(self.rig.geometry, current)[current.index(matches[0])] > 0
+            and all(
+                sum(math.dist(old.xy, new.xy) < 0.003 for new in current) == 1
+                for old in views
+            ),
+        )
+        stamp, rgb, metadata = await self.rig.wrist_closeup(
+            fresh.stamp_ns, matches[0].xy
+        )
+        x, y = map(round, metadata["target_center_px"])
+        radius = 64
+        self.require(
+            "Fresh centered wrist detail",
+            stamp > fresh.stamp_ns
+            and metadata["stamp_ns"] == stamp
+            and radius <= x <= rgb.shape[1] - radius
+            and radius <= y <= rgb.shape[0] - radius,
+        )
+        detail = (
+            rgb[y - radius : y + radius, x - radius : x + radius]
+            .repeat(4, 0)
+            .repeat(4, 1)
+        )
+        with (self.log.path / "wrist.npz").open("xb") as out:
+            np.savez_compressed(out, wrist=rgb, wrist_detail=detail)
+        self.log.event(
+            "orientation", "wrist_capture", metadata=metadata, candidate_index=idx
+        )
+        wrist = await self.tools.choose(
+            "orientation",
+            "measure_orientation",
+            {"axis_view": "wrist_detail", "simulated": True},
+            images={"wrist_detail": detail},
+            alternatives=(),
+        )
+        axis = axis_to_overhead(wrist.axis_deg, metadata)
+        self.log.event(
+            "orientation", "wrist_axis", overhead_deg=axis, candidate_index=idx
+        )
+        # Force the later confirmation to occur after both the wrist exposure and inference.
+        self.wrist_stamp = stamp
+        return replace(choice, axis_deg=axis)
+
+    async def confirm_grasp(self, frame, views, view, reviewed_axis):
+        # Independent, image-based clearance proxy. Use it only to audit
+        # the choice. RUA still has to admit and verify each motion.
+        margins = clearances(self.rig.geometry, views)
+        self.log.event(
+            "locate",
+            "selection",
+            stamp_ns=frame.stamp_ns,
+            xy_m=view.xy,
+            center_px=view.center_px,
+            candidate_index=views.index(view),
+            clearance_m=margins,
+            candidates=[asdict(v) for v in views],
+        )
+        if len(views) > 1:
+            self.require(
+                "Selected capsule has independent clearance",
+                margins[views.index(view)] > 0,
+            )
+            self.see.track_selected(views, view)
+        fresh = await self.ctrl.observe("locate_confirm")
+        self.require(
+            "New confirmation exposure",
+            fresh.stamp_ns > getattr(self, "wrist_stamp", frame.stamp_ns),
+        )
+        matches = [
+            v
+            for v in self.see.candidates(fresh)
+            if math.dist(v.xy, view.xy) < 0.003
+            and self.checks.same_axis(v.image_axis_deg, view.image_axis_deg)
+            and (
+                reviewed_axis is None
+                or self.checks.same_axis(v.image_axis_deg, reviewed_axis)
+            )
+        ]
+        self.require(
+            "Unique selected pill still aligned after inference", len(matches) == 1
+        )
+        return matches[0], fresh
+
+    def selected_view(self, views, choice):
+        idx = choice.candidate_index
+        self.require("Valid pill selection", idx is not None and 0 <= idx < len(views))
+        view = views[idx]
+        self.require(
+            "Image review agrees with the measured orientation",
+            choice.axis_deg is not None
+            and self.checks.same_axis(view.image_axis_deg, choice.axis_deg),
+        )
+        return view
+
     async def locate(self):
+        if self.full_driver:
+            for scan in range(2):
+                survey = await self.ctrl.observe(f"survey_cup_{scan}")
+                cup = self.see.target(survey)
+                choice = await self.tools.choose(
+                    self.ctrl.stage,
+                    "survey_cup",
+                    {"cup_m": cup, "frame": "arm_base_xyz_z_up", "simulated": True},
+                    images=survey.images,
+                )
+                if choice.tool == "survey_cup":
+                    self.tools.completed(
+                        "survey_cup", cup_m=cup, stamp_ns=survey.stamp_ns
+                    )
+                    break
+            else:
+                raise Unobserved("No unambiguous cup survey")
         for scan in range(2):
             f = await self.ctrl.observe(f"locate_{scan}")
             try:
                 with self.log.timed(self.ctrl.stage, "verification"):
                     views = self.see.candidates(f)
+                    if not views:
+                        raise Unobserved("No eligible pill on the support")
                     cup = self.see.target(f)
+            except PartialView as exc:
+                self.log.event(self.ctrl.stage, "partial_view", center_px=exc.center_px)
+                if self.grasp_only:
+                    # A center can be assessed visually without granting permission
+                    # to plan a grasp from a partial silhouette.
+                    await self.select_grasp(f, [exc], self.see.target(f))
+                    raise Unobserved(
+                        "Local detector vetoed grasp of a partial silhouette"
+                    ) from exc
+                raise
             except Unobserved as exc:
+                if self.grasp_only and scan == 0:
+                    self.log.event(self.ctrl.stage, "reobserve", issue=str(exc))
+                    continue
                 advice = await self.review(
                     "Ambiguous acquisition. Reobserve or stop.", {"issue": str(exc)}, f
                 )
@@ -115,32 +368,83 @@ class Placement:
                 cup_m=cup,
                 candidates=[asdict(v) for v in views],
             )
-            advice = await self.review(
-                "Select the brown pill on the purple plate and confirm its long axis in the overhead image.",
-                {"candidates": [{"center_px": v.center_px} for v in views]},
-                f,
-            )
-            if advice and advice.decision == "reobserve" and scan == 0:
-                continue
-            idx = advice.candidate_index if advice else None
-            if idx is None:
-                self.require("Unique pill on selected support", len(views) == 1)
-                idx = 0
-            self.require("Valid pill selection", 0 <= idx < len(views))
-            view = views[idx]
-            if advice:
-                self.require(
-                    "Image review agrees with the measured orientation",
-                    advice.decision == "confirm"
-                    and advice.axis_deg is not None
-                    and self.checks.same_axis(view.image_axis_deg, advice.axis_deg),
+            if self.grasp_only:
+                choice = await self.select_grasp(f, views, cup)
+                view = self.selected_view(views, choice)
+                axis = choice.axis_deg
+            elif self.full_driver:
+                choice = await self.tools.choose(
+                    self.ctrl.stage,
+                    "locate_pill",
+                    {
+                        "candidates": [asdict(v) for v in views],
+                        "cup_m": cup,
+                        "axis_view": "overhead",
+                        "simulated": True,
+                    },
+                    images=f.images,
                 )
-            self.sample(
+                if choice.tool == "reobserve":
+                    continue
+                self.tools.completed(
+                    "locate_pill",
+                    stamp_ns=f.stamp_ns,
+                    candidates=[asdict(v) for v in views],
+                )
+                f = await self.ctrl.observe(f"grasp_selection_{scan}")
+                views = self.see.candidates(f)
+                cup = self.see.target(f)
+                with self.selection_window():
+                    choice = await self.tools.choose(
+                        self.ctrl.stage,
+                        "pick_and_verify",
+                        {
+                            "candidates": [asdict(v) for v in views],
+                            "cup_m": cup,
+                            "axis_view": "overhead",
+                            "simulated": True,
+                        },
+                        images=f.images,
+                    )
+                if choice.tool == "reobserve":
+                    continue
+                view = self.selected_view(views, choice)
+                axis = choice.axis_deg
+            else:
+                with self.selection_window():
+                    advice = await self.review(
+                        "Select the brown pill on the purple plate and confirm its long axis in the overhead image.",
+                        {"candidates": [{"center_px": v.center_px} for v in views]},
+                        f,
+                    )
+                if advice and advice.decision == "reobserve" and scan == 0:
+                    continue
+                idx = advice.candidate_index if advice else None
+                if idx is None:
+                    if advice:
+                        self.require("Unique pill on selected support", len(views) == 1)
+                    # Local policy prefers the capsule nearest the support center.
+                    idx = min(
+                        range(len(views)),
+                        key=lambda i: math.dist(views[i].xy, views[i].plate_xy),
+                    )
+                self.require("Valid pill selection", 0 <= idx < len(views))
+                view = views[idx]
+                axis = advice.axis_deg if advice else None
+                if advice:
+                    self.require(
+                        "Image review agrees with the measured orientation",
+                        advice.decision == "confirm"
+                        and advice.axis_deg is not None
+                        and self.checks.same_axis(view.image_axis_deg, advice.axis_deg),
+                    )
+            view, f = await self.confirm_grasp(f, views, view, axis)
+            sample = self.sample(
                 f,
                 near=(*view.xy, self.rig.geometry.support_z + self.rig.geometry.radius),
                 aligned=view.xy,
             )
-            return view, cup, f
+            return view, sample.cup, f
         raise Unobserved("No unambiguous acquisition")
 
     def sample(self, frame, *, near=None, aligned=None, retained=False):
@@ -179,23 +483,6 @@ class Placement:
                     distance_m=math.dist(pill, self.ctrl.tool),
                 )
             return Sample(frame.stamp_ns, pill, cup)
-
-    async def step(self, name, action):
-        frame = await self.ctrl.act(name, action)
-        if self.ctrl.reconcile:
-            advice = await self.review(
-                "Review a recovered job. Confirm if a new observation is appropriate.",
-                {"stage": name, "job": "completed", "held": True},
-                frame,
-            )
-            if advice and advice.decision == "stop":
-                raise Unobserved("Recovery review requested a stop")
-            frame = await self.ctrl.observe(name + "_reobserved")
-            self.ctrl.reconcile = False
-            self.log.event(
-                name, "reconciled", stamp_ns=frame.stamp_ns, resubmitted=False
-            )
-        return frame
 
     def flight(self, frames, start_ns):
         """Read only camera exposures. A bounced resting point cannot set aim."""
@@ -311,10 +598,42 @@ class Placement:
         self.require(
             "Retention stable after lift", math.dist(held.pill, lifted.pill) < 0.006
         )
+        self.tools.completed(
+            "pick_and_verify",
+            lift_verified=True,
+            retention_verified=True,
+            stamp_ns=f.stamp_ns,
+            pill_m=held.pill,
+        )
         target = held.cup
         if self.checks.moved(initial, target):
             self.log.event("retain", "replan", previous_m=initial, current_m=target)
+        reobservations = 0
         for n in range(3):
+            if self.full_driver:
+                choice = await self.tools.choose(
+                    "transport",
+                    "transfer_to_cup",
+                    {
+                        "held_pill_m": held.pill,
+                        "cup_m": target,
+                        "lift_verified": self.picked,
+                        "retention_verified": True,
+                        "simulated": True,
+                    },
+                    images=f.images,
+                )
+                f = await ctrl.observe(f"transfer_refresh_{n}")
+                held = self.sample(f, retained=True)
+                if self.checks.moved(target, held.cup):
+                    self.log.event(
+                        "transport", "replan", previous_m=target, current_m=held.cup
+                    )
+                    target = held.cup
+                if choice.tool == "reobserve":
+                    reobservations += 1
+                    continue
+                reobservations = 0
             with self.log.timed("transport", "planning"):
                 aim = self.memory.apply(target)
                 q = ctrl.goals.above(aim, geom.rim_z)
@@ -329,15 +648,64 @@ class Placement:
                     ctrl.stage, "replan", previous_m=target, current_m=current.cup
                 )
                 target = current.cup
+                held = current
                 continue
             self.require(
                 "Stationary release aligned",
                 self.checks.at_release(current.pill, aim),
                 aim_m=aim,
             )
+            self.tools.completed(
+                "transfer_to_cup",
+                retention_verified=True,
+                target_refreshed=True,
+                stamp_ns=f.stamp_ns,
+                cup_m=current.cup,
+            )
+            if self.full_driver:
+                for review in range(2):
+                    choice = await self.tools.choose(
+                        "pre_release",
+                        "release_and_verify",
+                        {
+                            "held_pill_m": current.pill,
+                            "cup_m": current.cup,
+                            "retention_verified": True,
+                            "stationary_release_aligned": True,
+                            "simulated": True,
+                        },
+                        images=f.images,
+                    )
+                    f = await ctrl.observe(f"release_refresh_{n}_{review}")
+                    current = self.sample(f, retained=True)
+                    if self.checks.moved(target, current.cup):
+                        break
+                    self.require(
+                        "Stationary release aligned after model call",
+                        self.checks.at_release(current.pill, aim),
+                        aim_m=aim,
+                    )
+                    if choice.tool == "release_and_verify":
+                        break
+                else:
+                    raise Unobserved("Astra requested repeated release reobservation")
+                if self.checks.moved(target, current.cup):
+                    self.log.event(
+                        "pre_release",
+                        "replan",
+                        previous_m=target,
+                        current_m=current.cup,
+                    )
+                    target = current.cup
+                    held = current
+                    continue
             self.committed = current.cup
             break
         else:
+            if reobservations:
+                raise Unobserved(
+                    "Astra exhausted the transfer attempts requesting reobservation"
+                )
             raise Unobserved("Cup did not remain stationary")
         self.log.event(
             "release", "commit", target_m=self.committed, stamp_ns=f.stamp_ns
@@ -372,6 +740,13 @@ class Placement:
             delta_m=self.error,
             distance_m=math.hypot(*self.error),
             span_ns=end[-1].stamp_ns - end[0].stamp_ns,
+        )
+        self.tools.completed(
+            "release_and_verify",
+            outcome=outcome,
+            delta_m=self.error,
+            separated=True,
+            stamp_ns=end[-1].stamp_ns,
         )
         return outcome
 

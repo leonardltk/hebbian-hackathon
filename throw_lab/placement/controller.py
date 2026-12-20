@@ -25,11 +25,21 @@ class Controller:
         self.last_sample_ns = 0
         self.frame = None
         self.tool = None
+        self.feedback = None
+        self.bench_feedback = None
         self.stage = "setup"
         self.reconcile = False
 
     async def state(self):
-        s = await self.arm.state()
+        if self.bench_feedback:
+            s, _ = await self.bench_feedback.read(
+                self.stage, after_ns=max(self.last_sample_ns, self.log.hold_ns)
+            )
+        else:
+            s = await self.arm.state()
+        return self.remember(s)
+
+    def remember(self, s):
         if not ready(s):
             raise RuntimeError("No measured stationary hold")
         if self.revision is not None and self.revision != s.revision:
@@ -46,6 +56,7 @@ class Controller:
         if self.log.last_id is None and s.last_command:
             self.log.last_id = s.last_command.command_id
         self.tool = self.goals.position(s.measured_joints)
+        self.feedback = s
         return s
 
     async def observe(self, stage, *, span_ns=0):
@@ -56,11 +67,17 @@ class Controller:
                 self.last_stamp + span_ns,
                 self.rig.barrier(int(s.sampled_unix_nano.root)),
             )
-            frame = await self.rig.capture(after)
+            if self.bench_feedback:
+                paired, frame = await self.bench_feedback.read(
+                    stage, after_ns=after, camera=True, point="wrist"
+                )
+                measured = self.remember(paired)
+            else:
+                frame = await self.rig.capture(after)
+                measured = await self.state()
             frame.check(self.rig.calibration, after)
             self.last_stamp = frame.stamp_ns
             self.frame = frame
-            measured = await self.state()
         self.log.image(stage, frame)
         self.log.event(
             stage,
@@ -103,10 +120,12 @@ class Controller:
             self.log.event,
             expected_revision=self.revision,
             expected_command_id=self.log.last_id,
+            min_sample_ns=self.last_sample_ns,
             required_cameras=self.rig.required_cameras,
             jaw_endpoints=self.mount.endpoints,
             purpose="Stationary placement",
             reconcile_wait=True,
+            feedback=self.bench_feedback,
         )
         self.reconcile = self.log.interrupted
         self.log.interrupted = False
@@ -114,12 +133,15 @@ class Controller:
         self.revision = None
         with self.log.timed(stage, "settling"):
             await asyncio.sleep(0.08)
-            async with asyncio.timeout(2):
-                while True:
-                    held = await self.state()
-                    if int(held.sampled_unix_nano.root) > self.log.hold_ns:
-                        break
-                    await asyncio.sleep(0.02)
+            if self.bench_feedback:
+                held = await self.state()
+            else:
+                async with asyncio.timeout(2):
+                    while True:
+                        held = await self.state()
+                        if int(held.sampled_unix_nano.root) > self.log.hold_ns:
+                            break
+                        await asyncio.sleep(0.02)
         achieved = tuple(held.measured_joints)
         self.log.event(
             stage,

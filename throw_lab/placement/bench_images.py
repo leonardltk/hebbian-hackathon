@@ -1,0 +1,163 @@
+"""Image decoding and independent evidence from the fixed bench view."""
+
+import io
+import math
+from dataclasses import dataclass
+
+import numpy as np
+from PIL import Image
+
+from ..trials.vision import Unobserved
+from .perception import groups
+
+WRIST = (320, 240)
+BENCH = (1920, 1080)
+
+
+def decode(data: bytes, size: tuple[int, int]) -> np.ndarray:
+    with Image.open(io.BytesIO(data), formats=("JPEG",)) as source:
+        if source.size != size:
+            raise Unobserved(f"Expected a {size[0]} by {size[1]} JPEG")
+        return np.asarray(source.convert("RGB"))
+
+
+def _edges(image):
+    # Use local contrast to tolerate illumination differences between sessions.
+    h, w, _ = image.shape
+    if (w, h) != BENCH or image.dtype != np.uint8:
+        raise Unobserved("Unexpected external camera format")
+    gray = image.reshape(h // 4, 4, w // 4, 4, 3).mean((1, 3, 4))
+    return np.stack(
+        [gray[1:-1, 2:] - gray[1:-1, :-2], gray[2:, 1:-1] - gray[:-2, 1:-1]]
+    )
+
+
+def register(images, base_region=(0, 432, 538, 1080)):
+    """Select persistent edges on the fixed base, excluding movable props.
+
+    The workstation's clamp and base occupy the lower left of the external
+    view. A cable or the cup itself must not serve as a calibration point.
+    The region is a rectangle in full-resolution external image pixels.
+    """
+    edges = np.stack([_edges(image) for image in images])
+    # An edge must be present and point the same way in every reference.
+    shared = np.maximum(edges.min(0), (-edges).min(0))
+    points = []
+    for y in range(0, shared.shape[1], 12):
+        for x in range(0, shared.shape[2], 12):
+            block = shared[:, y : y + 12, x : x + 12]
+            axis, j, i = map(int, np.unravel_index(block.argmax(), block.shape))
+            x0, y0, x1, y1 = base_region
+            if (
+                block[axis, j, i] > 32
+                and x0 <= 4 * (x + i + 1) < x1
+                and y0 <= 4 * (y + j + 1) < y1
+            ):
+                points.append(
+                    (axis, y + j, x + i, int(np.sign(edges[0, axis, y + j, x + i])))
+                )
+    if len(points) < 20:
+        raise Unobserved("Insufficient fixed landmarks across reference views")
+    return tuple(points)
+
+
+def registration_score(rgb, points):
+    edges = _edges(rgb)
+    axis, y, x, sign = np.asarray(points).T
+    if (
+        np.min([axis.min(), y.min(), x.min()]) < 0
+        or axis.max() >= 2
+        or y.max() >= edges.shape[1]
+        or x.max() >= edges.shape[2]
+        or not np.all(np.abs(sign) == 1)
+    ):
+        raise ValueError("Invalid camera registration pixels")
+    return float(np.mean(edges[axis, y, x] * sign > 16))
+
+
+@dataclass(frozen=True)
+class Support:
+    center_px: tuple[float, float]
+    size_px: tuple[float, float]
+    visible_area_px: int
+
+    def fragment(self):
+        """A uniquely segmented patch can direct an empty wrist search only."""
+        return (
+            self.visible_area_px >= 4000
+            and min(self.size_px) >= 45
+            and max(self.size_px) >= 100
+            and max(self.size_px) <= 260
+        )
+
+    def on_table(self, anchor):
+        # Require the revealed lid footprint at the demonstrated support,
+        # allowing a small lateral shift as the jaws close.
+        return (
+            math.dist(self.center_px, anchor) <= 55
+            and self.visible_area_px >= 15000
+            and self.size_px[0] >= 145
+            and self.size_px[1] >= 130
+        )
+
+
+def support(rgb):
+    """Visible purple support. No assumption that a clipped lid is empty."""
+    r, g, b = rgb[::4, ::4].astype(np.int16).transpose(2, 0, 1)
+    mask = (b >= g + 18) & (r >= g + 20) & (b >= r - 20) & (r >= 70) & (b > 70)
+    y, x = np.nonzero(mask)
+    if not 100 <= len(x) < mask.size // 6:
+        raise Unobserved("No distinct purple support in the fixed camera")
+    regions = [region for region in groups(np.c_[x, y], gap=2) if len(region) >= 100]
+    if len(regions) != 1:
+        raise Unobserved("Ambiguous purple support in the fixed camera")
+    region = regions[0] * 4
+    return Support(
+        tuple(map(float, region.mean(0))),
+        tuple(map(float, np.ptp(region, 0))),
+        len(region) * 16,
+    )
+
+
+def workspace_pill(rgb, plate):
+    """Check this station's brown capsule on the purple plate before a survey.
+
+    A fixed-camera presence check cannot authorize a grasp. The later wrist
+    observation and independent Astra decision still have to agree.
+    """
+    x, y = map(round, plate.center_px)
+    radius = round(min(plate.size_px) / 2)
+    if (
+        not plate.fragment()
+        or not plate.on_table(plate.center_px)
+        or x < radius
+        or y < radius
+        or x + radius >= rgb.shape[1]
+        or y + radius >= rgb.shape[0]
+    ):
+        return None
+    patch = rgb[y - radius : y + radius + 1, x - radius : x + radius + 1]
+    r, g, b = patch.astype(np.int16).transpose(2, 0, 1)
+    # Work-area JPEGs differ in color and scale from the wrist camera.
+    brown = (r > g + 18) & (r > b + 3) & (r < 155) & (g < 110) & (b < 132)
+    v, u = np.nonzero(brown)
+    inside = (u - radius) ** 2 + (v - radius) ** 2 <= radius**2
+    points = np.c_[u[inside], v[inside]].astype(float) - radius
+    if not 0.07 * radius**2 <= len(points) <= 0.36 * radius**2:
+        return None
+    components = [p for p in groups(points, gap=2) if len(p) >= 0.02 * radius**2]
+    if len(components) != 1:
+        return None
+    component = components[0]
+    center = component.mean(0)
+    _, axes = np.linalg.eigh(np.cov(component.T))
+    width, length = np.ptp(component @ axes, axis=0) / radius
+    if (
+        not 0.25 <= width <= 0.53
+        or not 0.55 <= length <= 1.08
+        or not 1.45 <= length / width <= 3.2
+        or np.linalg.norm(center) > 0.82 * radius
+        or np.linalg.norm(component, axis=1).max() >= radius
+    ):
+        return None
+    return tuple(map(float, center + (x, y)))

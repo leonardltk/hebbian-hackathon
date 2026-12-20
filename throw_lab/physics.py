@@ -64,7 +64,7 @@ def arm_xml():
     return root
 
 
-def make_model(step=0.001, *, configure_world=None):
+def make_model(step=0.001, *, configure_world=None, extra_free_joints=()):
     root = arm_xml()
     root.find("option").set("timestep", str(step))
     world = root.find("worldbody")
@@ -120,6 +120,7 @@ def make_model(step=0.001, *, configure_world=None):
         "wrist_roll",
         "gripper",
         "free",
+        *extra_free_joints,
     ):
         raise ValueError("Unexpected SO-101 joint layout")
     return m

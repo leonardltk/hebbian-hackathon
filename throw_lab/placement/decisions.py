@@ -108,8 +108,10 @@ class SimpleDecisions:
             for a, b in itertools.pairwise(samples)
         ):
             return Outcome.UNKNOWN
+        # The camera can underestimate the radial distance at the rim.
+        # Require 1 mm of measured clearance before claiming containment.
         if all(
-            math.dist(s.pill[:2], s.cup) + g.half_length < g.cup_radius
+            math.dist(s.pill[:2], s.cup) + g.half_length + 0.001 < g.cup_radius
             and g.floor_z <= s.pill[2] <= g.floor_z + g.half_length + 0.004
             for s in samples
         ):

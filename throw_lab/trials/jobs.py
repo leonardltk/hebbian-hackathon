@@ -174,7 +174,7 @@ async def diagnose(client, arm, operation_id, handle, log):
         try:
             observation = await asyncio.wait_for(read(), 2)
         except Exception as exc:  # noqa: BLE001 - preserve the original failure on an unavailable transport
-            log("inspection_failed", source=name, detail=str(exc))
+            log("inspection_failed", source=name, detail=type(exc).__name__)
         else:
             log("inspection", source=name, value=observation.model_dump(mode="json"))
 
@@ -250,6 +250,8 @@ async def run_checked(
     purpose="Capsule throw",
     reconcile_wait=False,
     expected_command_id=None,
+    min_sample_ns=None,
+    feedback=None,
 ):
     """Compile, submit once, persist the run ID, and verify the resulting hold."""
 
@@ -268,9 +270,14 @@ async def run_checked(
         raise RuntimeError(f"RUA rejected {stage}: {answer}")
     artifact = answer.artifact
     check_plan(artifact, arm.name, action)
-    state = await arm.state()
+    if feedback is None:
+        state = await arm.state()
+    else:
+        state, _ = await feedback.read(stage, point="before_submission")
     if not ready(state):
         raise RuntimeError(f"Arm is not ready for {stage}")
+    if min_sample_ns is not None and int(state.sampled_unix_nano.root) < min_sample_ns:
+        raise RuntimeError(f"Feedback predates the observation for {stage}")
     if expected_revision is not None and state.revision != expected_revision:
         raise RuntimeError(f"Arm revision changed since the observation for {stage}")
     if expected_command_id is not None and (
@@ -296,15 +303,18 @@ async def run_checked(
             required_cameras=required_cameras,
         )
         log("accepted", job_id=handle.id, elapsed_s=time.monotonic() - started)
-        try:
-            result = await asyncio.wait_for(handle.wait(), 30)
-        except (TimeoutError, ConnectionError) as exc:
-            if not reconcile_wait:
-                raise
-            # A waiter can disconnect after acceptance. Never submit a second job.
-            log("wait_interrupted", job_id=handle.id, reason=type(exc).__name__)
-            result = await asyncio.wait_for(handle.status(), 2)
-            log("inspection", source="run", value=result.model_dump(mode="json"))
+        if feedback is not None:
+            result = await feedback.wait_job(stage, handle)
+        else:
+            try:
+                result = await asyncio.wait_for(handle.wait(), 30)
+            except (TimeoutError, ConnectionError) as exc:
+                if not reconcile_wait:
+                    raise
+                # A waiter can disconnect after acceptance. Never submit a second job.
+                log("wait_interrupted", job_id=handle.id, reason=type(exc).__name__)
+                result = await asyncio.wait_for(handle.status(), 2)
+                log("inspection", source="run", value=result.model_dump(mode="json"))
         record(stage, result)
         if result.id != handle.id:
             raise RuntimeError("Unexpected job identity")
@@ -333,7 +343,15 @@ async def run_checked(
             jaw_endpoints=jaw_endpoints,
         )
         wait_start = time.monotonic()
-        held = await wait_held(arm, command)
+        if feedback is None:
+            held = await wait_held(arm, command)
+        else:
+            held, _ = await feedback.read(
+                stage,
+                command=command,
+                point="after_completion",
+                interrupted=feedback.log.interrupted,
+            )
         completion = command.phase.completion
         log(
             "verified",
@@ -350,6 +368,11 @@ async def run_checked(
         )
         return command
     except (Exception, asyncio.CancelledError) as exc:
-        log("interrupted", detail=f"{type(exc).__name__}: {exc}")
+        log(
+            "interrupted",
+            detail=type(exc).__name__
+            if feedback is not None
+            else f"{type(exc).__name__}: {exc}",
+        )
         await diagnose(client, arm, operation_id, handle, log)
         raise

@@ -18,6 +18,14 @@ class PickupView:
     center_px: tuple[float, float]
 
 
+class PartialView(Unobserved):
+    """A visible fragment for review, never a pose for motion."""
+
+    def __init__(self, center_px):
+        super().__init__("Partial or overlapping pill on support")
+        self.center_px = center_px
+
+
 def pixels(image, feature):
     # Ignore isolated render highlights. Never impute an object from the tool pose.
     r, g, b = image.transpose(2, 0, 1).astype(np.int16)
@@ -108,6 +116,16 @@ class Perception:
             )
         self.cameras = calibration
         self.geometry = geometry
+        self.unselected_support = ()
+        self.off_support = ()
+
+    def track_selected(self, views, selected):
+        """Exclude only the other measured support positions, never simulator truth."""
+        self.unselected_support = tuple(
+            (*v.xy, self.geometry.support_z + self.geometry.radius)
+            for v in views
+            if v != selected
+        )
 
     def target(self, frame: Frame):
         camera = self.cameras["overhead"]
@@ -143,10 +161,15 @@ class Perception:
             cam.plane(pixels(image, "plate"), geom.support_z), geom.plate_radius
         )
         out = []
+        off_support = []
         for uv in groups(pixels(image, "pill")):
             xy = cam.plane(uv, geom.support_z + geom.radius)
             midpoint = xy.mean(0)
             if math.dist(midpoint, center) > geom.plate_radius:
+                # Table-height projection is only an exclusion mask. A loose
+                # component cannot provide positive evidence of a held pill.
+                floor_xy = cam.plane(uv, geom.radius).mean(0)
+                off_support.append((*map(float, floor_xy), geom.radius))
                 continue
             _, axes = np.linalg.eigh(np.cov(xy.T))
             short, long = np.ptp(xy @ axes, axis=0)
@@ -156,7 +179,7 @@ class Perception:
                 rtol=0,
                 atol=0.003,
             ):
-                raise Unobserved("Partial or overlapping pill on support")
+                raise PartialView(tuple(map(float, uv.mean(0))))
             angle = math.atan2(axes[1, 1], axes[0, 1]) % math.pi
             _, uv_axes = np.linalg.eigh(np.cov(uv.T))
             orientation = math.degrees(math.atan2(uv_axes[1, 1], uv_axes[0, 1])) % 180
@@ -171,6 +194,7 @@ class Perception:
             )
         if not out:
             raise Unobserved("No matching horizontal pill on the selected support")
+        self.off_support = tuple(off_support)
         return out
 
     def spatial(self, frame: Frame, *, near=None):
@@ -181,6 +205,24 @@ class Perception:
                 continue
             try:
                 uv = pixels(frame.images[name], "pill")
+                excluded = self.unselected_support + self.off_support
+                if excluded:
+                    pieces = groups(uv)
+                    eligible = []
+                    for piece in pieces:
+                        center = piece.mean(0)
+                        if any(
+                            np.linalg.norm(center - project(cam, xyz))
+                            * np.linalg.norm(np.subtract(xyz, cam.origin))
+                            / cam.fx
+                            < 0.011
+                            for xyz in excluded
+                        ):
+                            continue
+                        eligible.append(piece)
+                    if len(eligible) != 1:
+                        continue
+                    uv = eligible[0]
                 if near is not None:
                     p = project(cam, near)
                     scale = np.linalg.norm(np.subtract(near, cam.origin)) / cam.fx
