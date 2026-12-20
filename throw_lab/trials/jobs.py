@@ -1,6 +1,7 @@
 """Validate RUA jobs and match their completion to fresh measured arm state."""
 
 import asyncio
+import itertools
 import math
 import time
 from uuid import uuid4
@@ -9,6 +10,7 @@ from hebbian_rua import Job
 from hebbian_rua.client.contract.server_api import (
     ArmMode,
     ControllerKind,
+    JobGripper,
     JobMove,
     JobStep,
 )
@@ -107,8 +109,12 @@ def check_result(result, arm, action, compilation_id, *, jaw_endpoints=(0.0, 1.5
         angle = closed if requested == 0 else opened if requested == 1 else None
         if 0 < requested < 1 and closed is not None and opened is not None:
             angle = closed + requested * (opened - closed)
-        if admitted.kind != "gripper" or not close(admitted.target_angle_radians, angle):
-            raise RuntimeError("Jaw calibration is missing or differs from the admitted target")
+        if admitted.kind != "gripper" or not close(
+            admitted.target_angle_radians, angle
+        ):
+            raise RuntimeError(
+                "Jaw calibration is missing or differs from the admitted target"
+            )
     return rec
 
 
@@ -173,9 +179,77 @@ async def diagnose(client, arm, operation_id, handle, log):
             log("inspection", source=name, value=observation.model_dump(mode="json"))
 
 
+def split_stops(action: JobMove, indices: list[int]):
+    """Rebuild a rejected, unexecuted path for review. Never resubmit it here.
+
+    At a required stop, finish the affected segment and settle. Preserve the
+    absolute reference schedule as offsets from the new segments. A jaw event
+    at the stop becomes its own job and requires explicit release revalidation.
+    """
+    if (
+        not indices
+        or sorted(set(indices)) != indices
+        or any(
+            type(i) is not int or not 0 <= i < len(action.waypoints) for i in indices
+        )
+    ):
+        raise ValueError("Unexpected stop indices")
+    times = [p.at_seconds for p in action.waypoints] + [action.at_seconds]
+    if any(t is not None for t in times) and (
+        None in times
+        or any(not math.isfinite(t) for t in times)
+        or any(b <= a for a, b in itertools.pairwise(times))
+    ):
+        raise ValueError("Cannot split an inconsistent reference schedule")
+    offset = 0.0
+    first = 0
+    result = []
+
+    def local(at):
+        return None if at is None else at - offset
+
+    for end in [*indices, len(action.waypoints)]:
+        stop = action.waypoints[end] if end < len(action.waypoints) else None
+        via = [
+            p.model_copy(update={"at_seconds": local(p.at_seconds)})
+            for p in action.waypoints[first:end]
+        ]
+        result.append(
+            action.model_copy(
+                update={
+                    "goal": stop.at if stop else action.goal,
+                    "at_seconds": local(times[end]),
+                    "waypoints": via,
+                    "gripper_opening": action.gripper_opening if first == 0 else None,
+                }
+            )
+        )
+        if stop and stop.gripper_opening is not None:
+            result.append(
+                JobGripper(
+                    gripper_opening=stop.gripper_opening,
+                    max_joint_speed=action.max_joint_speed,
+                )
+            )
+        offset = times[end] or 0.0
+        first = end + 1
+    return result
+
+
 async def run_checked(
-    client, arm, stage, action, record, event, *, required_cameras=(), expected_revision=None,
+    client,
+    arm,
+    stage,
+    action,
+    record,
+    event,
+    *,
+    required_cameras=(),
+    expected_revision=None,
     jaw_endpoints=(0.0, 1.5),
+    purpose="Capsule throw",
+    reconcile_wait=False,
+    expected_command_id=None,
 ):
     """Compile, submit once, persist the run ID, and verify the resulting hold."""
 
@@ -199,6 +273,10 @@ async def run_checked(
         raise RuntimeError(f"Arm is not ready for {stage}")
     if expected_revision is not None and state.revision != expected_revision:
         raise RuntimeError(f"Arm revision changed since the observation for {stage}")
+    if expected_command_id is not None and (
+        not state.last_command or state.last_command.command_id != expected_command_id
+    ):
+        raise RuntimeError(f"Last command changed since the observation for {stage}")
     operation_id = uuid4()
     log(
         "submission",
@@ -213,17 +291,46 @@ async def run_checked(
         handle = await client.start_compiled_job_execution(
             artifact.compilation_id,
             expected_revisions={arm.name: state.revision},
-            purpose=f"Capsule throw - {stage}",
+            purpose=f"{purpose} - {stage}",
             operation_id=operation_id,
             required_cameras=required_cameras,
         )
         log("accepted", job_id=handle.id, elapsed_s=time.monotonic() - started)
-        result = await asyncio.wait_for(handle.wait(), 30)
+        try:
+            result = await asyncio.wait_for(handle.wait(), 30)
+        except (TimeoutError, ConnectionError) as exc:
+            if not reconcile_wait:
+                raise
+            # A waiter can disconnect after acceptance. Never submit a second job.
+            log("wait_interrupted", job_id=handle.id, reason=type(exc).__name__)
+            result = await asyncio.wait_for(handle.status(), 2)
+            log("inspection", source="run", value=result.model_dump(mode="json"))
         record(stage, result)
         if result.id != handle.id:
             raise RuntimeError("Unexpected job identity")
+        failure = getattr(result.phase, "failure", None)
+        stops = getattr(failure, "stop_required_waypoint_indices", None)
+        if stops and isinstance(action, JobMove):
+            indices = [index.root for index in stops]
+            log("stop_required", job_id=result.id, waypoint_indices=indices)
+            steps = split_stops(action, indices)
+            # Only this one-step job failed. Prepare the replacement for review.
+            # No job with modified release semantics is automatically submitted.
+            revised = Job(steps=[JobStep(arms={arm.name: step}) for step in steps])
+            preview = await client.compile_job(revised)
+            log(
+                "stop_preview",
+                job_id=result.id,
+                submitted=False,
+                requires_release_review=True,
+                plan=preview.model_dump(mode="json"),
+            )
         command = check_result(
-            result, arm.name, action, artifact.compilation_id, jaw_endpoints=jaw_endpoints
+            result,
+            arm.name,
+            action,
+            artifact.compilation_id,
+            jaw_endpoints=jaw_endpoints,
         )
         wait_start = time.monotonic()
         held = await wait_held(arm, command)

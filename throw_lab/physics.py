@@ -64,7 +64,7 @@ def arm_xml():
     return root
 
 
-def make_model(step=0.001):
+def make_model(step=0.001, *, configure_world=None):
     root = arm_xml()
     root.find("option").set("timestep", str(step))
     world = root.find("worldbody")
@@ -107,6 +107,8 @@ def make_model(step=0.001):
         priority="1",
         quat="1 1 0 0",
     )
+    if configure_world is not None:
+        configure_world(world)
     m = mj.MjModel.from_xml_string(ET.tostring(root, encoding="unicode"))
     config = tomllib.loads((ROBOT / "profiles/so101-common.toml").read_text())
     m.actuator("gripper").forcerange[:] *= config["gripper"]["force_fraction"]

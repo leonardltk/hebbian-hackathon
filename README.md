@@ -26,6 +26,21 @@ uv run --locked python agent.py --simulate "Set the gripper opening to 0.5 once,
 
 Add `--camera sim_overview` or `--camera sim_wrist` to send that simulated view. With no camera selected the agent uses robot state. Task, observations and tool results go to OpenAI through the Responses API with stored conversation turns. RUA session recording is disabled. Each run is limited to six turns and 120 seconds. Check the printed tool results and final joint readings before repeating a task.
 
+## Run a camera-guided pick-and-drop
+
+The [stationary placement application](throw_lab/placement/README.md) runs without an open chat.
+It starts a private RUA server, locates a free pill on a plate in MuJoCo camera images, and verifies the drop in a cup.
+The default run uses local decisions.
+An optional Astra adviser can review images without access to robot tools.
+The command has no physical arm option.
+
+After you prepare the [local simulator and RUA binary](throw_lab/placement/README.md#prepare-the-simulator), run one placement in a new directory.
+
+```sh
+.venv/bin/python -m throw_lab.placement simulate --output artifacts/placement-01
+.venv/bin/python -m throw_lab.placement.audit artifacts/placement-01
+```
+
 ## Develop
 
 Run `uv run --locked python -m unittest -v` for offline tests. Use `uv add` for dependencies and commit the updated lockfile. Keep event-specific work in this repository. Choose one operator at a time and coordinate before switching the server or robot.
