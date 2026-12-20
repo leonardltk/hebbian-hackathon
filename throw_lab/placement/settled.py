@@ -74,6 +74,15 @@ class SettledCloud(CloudCamera):
                         self.client.camera_jpeg(self.name, maximum_bytes=16_000_000),
                         0.8,
                     )
+                    received = time.monotonic_ns()
+                    if frame.captured_at_unix_ns is not None:
+                        raise Unobserved(
+                            "Overhead capture clock changed. Use timestamped mode."
+                        )
+                    # A delayed event loop can deliver a response before the
+                    # timeout callback runs. Never admit that frame.
+                    if received - start > 800_000_000:
+                        raise TimeoutError
                 except TimeoutError:
                     timeouts += 1
                     if self.recording is not None or timeouts >= 3:
@@ -83,12 +92,6 @@ class SettledCloud(CloudCamera):
                     )
                     continue
                 timeouts = 0
-                received = time.monotonic_ns()
-                if (
-                    frame.captured_at_unix_ns is not None
-                    or received - start > 800_000_000
-                ):
-                    raise Unobserved("Overhead camera timing changed")
                 key = hashlib.sha256(frame.jpeg).digest()
                 if self.latest and frame.jpeg == self.latest[3]:
                     # A cache hit is not a new observation. Bound the wait.

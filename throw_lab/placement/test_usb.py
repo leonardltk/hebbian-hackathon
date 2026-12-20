@@ -183,6 +183,83 @@ class CloudTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(cam.last_exposure["captured_at_unix_ns"])
         self.assertEqual(cam.last_exposure["received_monotonic_ns"], 31)
 
+    async def test_delayed_completion_discarded_before_use(self):
+        from unittest.mock import AsyncMock
+        from hebbian_rua.client.server_types import CameraJpeg
+        from .settled import SettledCloud
+
+        late = CameraJpeg(b"late", (1.0, 2.0), None)
+        fresh = CameraJpeg(b"fresh", (1.0, 2.0), None)
+        for recording in (None, []):
+            client = Bag(
+                camera_jpeg=AsyncMock(
+                    side_effect=[
+                        late,
+                        fresh,
+                        TimeoutError(),
+                        TimeoutError(),
+                        TimeoutError(),
+                    ]
+                )
+            )
+            cam = SettledCloud(client, None, "overhead", Mock())
+            cam.recording = recording
+            with (
+                patch(
+                    "throw_lab.placement.settled.time.monotonic_ns",
+                    side_effect=[
+                        0,
+                        800000001,
+                        900000000,
+                        910000000,
+                        920000000,
+                        930000000,
+                        940000000,
+                    ],
+                ),
+                patch("throw_lab.placement.settled.asyncio.sleep"),
+                self.assertRaisesRegex(Unobserved, "timed out"),
+            ):
+                await cam._read()
+            if recording is None:
+                self.assertEqual(cam.index, 1)
+                self.assertEqual(cam.latest[3], b"fresh")
+            else:
+                self.assertEqual(client.camera_jpeg.await_count, 1)
+                self.assertIsNone(cam.latest)
+                self.assertEqual(recording, [])
+
+    async def test_prompt_allows_camera_work_before_operator_reply(self):
+        import os
+        from .stationary import confirm_workspace
+
+        for reply, expected in (("START", True), ("", False), ("RESET", False)):
+            read, write = os.pipe()
+            with (
+                os.fdopen(read) as reader,
+                os.fdopen(write, "w") as writer,
+                patch("sys.stdin", reader),
+                patch(
+                    "builtins.input",
+                    side_effect=AssertionError("Blocking terminal input"),
+                ),
+                patch("builtins.print"),
+                patch("throw_lab.placement.stationary.asyncio.sleep") as pause,
+            ):
+                prompt = asyncio.create_task(confirm_workspace("offline"))
+                loop = asyncio.get_running_loop()
+                advanced = loop.create_future()
+                loop.call_soon(advanced.set_result, True)
+                await advanced
+                self.assertFalse(prompt.done())
+                writer.write(reply + "\n")
+                writer.flush()
+                self.assertEqual(await asyncio.wait_for(prompt, 1), expected)
+                if expected:
+                    pause.assert_awaited_once_with(3)
+                else:
+                    pause.assert_not_awaited()
+
     async def test_overhead_rejects_repeat_and_clock_switch(self):
         from unittest.mock import AsyncMock
 

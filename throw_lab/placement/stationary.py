@@ -9,9 +9,12 @@ from .usb import HELPER, check_inputs, check_video, devices
 
 
 async def confirm_workspace(file):
+    from .operator_run import read_confirmation
+
     print("Check both views and the actual workspace. Reference image", file)
     print("Confirm empty jaws, clear paths and support at power-off. Stay at the stop.")
-    if input("Type START for one cycle, or Return to cancel > ").strip() != "START":
+    print("Type START for one cycle, or Return to cancel > ", end="", flush=True)
+    if not await read_confirmation("START"):
         return False
     print("Move hands clear of the keyboard and cameras. Checking the full view again.")
     await asyncio.sleep(3)

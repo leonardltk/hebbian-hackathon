@@ -1,5 +1,6 @@
 """A single stationary placement with the real bench camera arrangement."""
 
+import asyncio
 import math
 from dataclasses import asdict, replace
 
@@ -539,7 +540,8 @@ class BenchPlacement(DecisionLoop):
                     score >= 0.85,
                     registration_score=score,
                 )
-                observed = detect_cup(image, self.target)
+                # A full-frame rim search can take seconds. Keep camera reads live.
+                observed = await asyncio.to_thread(detect_cup, image, self.target)
                 self.log.event(stage, "rim", sample=sample, **asdict(observed))
                 if observed.usable and self.view_rim.same_scale(observed):
                     break
