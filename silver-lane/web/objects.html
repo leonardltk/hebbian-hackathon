@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="theme-color" content="#101215" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="connect-src 'none'; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'"
+    />
+    <title>Pill &amp; cup · Throw Again</title>
+    <link rel="icon" href="/icon.svg" />
+    <link rel="stylesheet" href="/style.css" />
+    <link rel="stylesheet" href="/objects.css" />
+    <script type="module" src="/objects.js"></script>
+  </head>
+  <body>
+    <header>
+      <div class="wrap topbar">
+        <div class="brand">
+          <img src="/icon.svg" alt="" width="36" height="36" />Throw Again<span
+            >Silver Lane</span
+          >
+        </div>
+        <div class="inline">
+          <span class="local"><i data-icon="scan"></i> Saved views only</span>
+          <a class="thin" href="/cup.html"><i data-icon="go"></i>Simulate</a>
+        </div>
+      </div>
+    </header>
+    <main class="wrap">
+      <div class="line titleline">
+        <div class="inline">
+          <h1>Pill &amp; cup</h1>
+          <span class="tag">Object study</span>
+        </div>
+        <div class="inline smallgap">
+          <button class="thin" id="photo">
+            <i data-icon="scan"></i>Trace <span>still</span>
+          </button>
+          <input
+            type="file"
+            id="still-file"
+            accept="image/jpeg,image/png,image/webp"
+            hidden
+          />
+          <button class="thin" id="export" aria-label="Export model">
+            <i data-icon="export"></i>Export <span>model</span>
+          </button>
+        </div>
+      </div>
+      <div class="study">
+        <section class="panel stage" aria-label="Interactive model">
+          <canvas
+            id="product"
+            tabindex="0"
+            aria-label="Model of the pill, lid and cup. Drag to rotate or use arrow keys."
+          ></canvas>
+          <div class="float page-control" aria-label="Viewpoint" role="group">
+            <button aria-pressed="true" data-view="3d">3D</button
+            ><button aria-pressed="false" data-view="top">Top</button
+            ><button aria-pressed="false" data-view="side">Side</button
+            ><button aria-pressed="false" data-view="pill">Pill</button>
+          </div>
+          <span class="float scale" id="scale">Illustrative scale</span>
+          <div class="float caption">
+            <span id="how"><i data-icon="drag"></i>Drag to orbit</span
+            ><button id="reset-view" class="subtle">
+              <i data-icon="reset"></i>Reset view
+            </button>
+          </div>
+        </section>
+        <section class="panel evidence">
+          <div class="line">
+            <h2>Saved observations</h2>
+            <span id="img-size" class="mono"></span>
+          </div>
+          <div
+            class="inline"
+            id="views"
+            role="group"
+            aria-label="Saved observations"
+          ></div>
+          <div id="plot-box">
+            <canvas
+              id="trace"
+              aria-label="Measured outlines and fitted curves in the original frame"
+            ></canvas>
+            <span id="trace-type">Image coordinates</span>
+          </div>
+          <div class="key">
+            <span class="samples">Observed edge</span
+            ><span class="fit">Fitted outline</span>
+            <div
+              id="frames"
+              aria-label="Compare saved frames"
+              role="group"
+              hidden
+            ></div>
+          </div>
+          <div class="line">
+            <h3 id="obs-title"></h3>
+            <span class="mono" id="support"></span>
+          </div>
+          <p id="summary"></p>
+          <div id="counts" class="mono" aria-live="polite"></div>
+        </section>
+      </div>
+      <section
+        class="parts"
+        id="parts"
+        aria-label="What the model uses"
+      ></section>
+      <section class="panel measures" id="measure">
+        <div class="line">
+          <h2>Physical measurements <small>mm</small></h2>
+          <button class="subtle" id="reset">
+            <i data-icon="reset"></i>Clear inputs
+          </button>
+        </div>
+        <p>
+          Measure from the tabletop for all heights. Use the distance between
+          centres for the pill’s offset. Leave unknowns blank. The lid and cup
+          opening sit at different heights and need separate scales.
+        </p>
+        <div class="data">
+          <div class="inputs" id="fields"></div>
+          <div id="analysis">
+            <h3>Opening fit · flat pill</h3>
+            <div class="value" id="offset"></div>
+            <p id="fit-info"></p>
+            <dl>
+              <div>
+                <dt>Cup margin at any tilt</dt>
+                <dd id="allAngles"></dd>
+              </div>
+              <div>
+                <dt>Cup lip width</dt>
+                <dd id="lip"></dd>
+              </div>
+              <div>
+                <dt>Lid recess depth</dt>
+                <dd id="recess"></dd>
+              </div>
+              <div>
+                <dt>Gap to lid edge</dt>
+                <dd id="lidGap"></dd>
+              </div>
+              <div>
+                <dt>Pill top above table</dt>
+                <dd id="top"></dd>
+              </div>
+              <div>
+                <dt>Cup rim above lid floor</dt>
+                <dd id="rise"></dd>
+              </div>
+            </dl>
+            <p id="bounds" hidden>
+              The tilt and lid figures use the diagonals of the pill’s bounding
+              box. A negative figure means that estimate cannot establish a fit.
+            </p>
+          </div>
+        </div>
+        <p role="alert" id="problem" hidden></p>
+        <div class="line footnote">
+          <small id="saved"></small
+          ><small
+            >Static geometry only. No arm, camera or cloud connection.</small
+          >
+        </div>
+      </section>
+      <footer>
+        <span>Throw Again &nbsp; / &nbsp; Silver Lane</span
+        ><span>Offline object model</span>
+      </footer>
+    </main>
+    <dialog id="editor" aria-labelledby="editor-title">
+      <div class="line">
+        <h2 id="editor-title">Trace a saved still</h2>
+        <button id="close-editor" class="icon" aria-label="Close trace">
+          <i data-icon="close"></i>
+        </button>
+      </div>
+      <p id="trace-help" aria-live="polite"></p>
+      <div class="line" id="pick-tools">
+        <div class="inline smallgap">
+          <button class="thin" data-object="prop" aria-pressed="true">
+            Pill
+          </button>
+          <button class="thin" data-object="lid" aria-pressed="false">
+            Lid
+          </button>
+          <button class="thin" data-object="rim" aria-pressed="false">
+            Lip
+          </button>
+        </div>
+        <button class="subtle" id="undo">Undo</button>
+      </div>
+      <canvas
+        id="photo-canvas"
+        aria-label="Mark the long axis and half width of each visible object"
+      ></canvas>
+      <div class="line" id="trace-actions">
+        <small
+          >The photo stays in memory until you close this panel. Only outlines
+          and colour samples enter the study.</small
+        >
+        <button class="primary" id="add-observation">Use outline</button>
+      </div>
+    </dialog>
+  </body>
+</html>

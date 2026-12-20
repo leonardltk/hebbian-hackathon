@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#101215">
+<meta http-equiv="Content-Security-Policy" content="connect-src 'self'; object-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'">
+<title>Cup simulator · Throw Again</title>
+<link rel="icon" href="/icon.svg" />
+<link rel="stylesheet" href="/style.css" />
+<link rel="stylesheet" href="/cup.css" />
+<script type="module" src="/cup.js"></script>
+</head>
+<body class="cup">
+<header><div class="wrap topbar">
+<div class="brand"><img src="/icon.svg" alt="" width="36" height="36" />Throw Again<span>Silver Lane</span></div>
+<nav aria-label="Exercise">
+<button data-exercise="throw" aria-pressed="true"><i data-icon="go"></i>Toss</button>
+<button data-exercise="place" aria-pressed="false"><i data-icon="down"></i>Pick &amp; place</button>
+</nav>
+<div class="tools">
+<a class="subtle" href="/"><i data-icon="back"></i>Box lane</a>
+<a class="thin" href="/objects.html"><i data-icon="cube"></i>Object study</a>
+</div>
+</div></header>
+<main class="wrap">
+<div class="line titleline">
+<div class="inline"><h1>Pill to cup</h1><span class="tag">Offline simulation</span></div>
+<div class="inline smallgap">
+<button class="subtle" id="dimensions" aria-label="Edit dimensions"><i data-icon="sliders"></i><span>Dimensions</span></button>
+<button class="subtle" id="reset" aria-label="Start fresh"><i data-icon="reset"></i><span>Start fresh</span></button>
+<button class="subtle" id="export" aria-label="Export simulation"><i data-icon="export"></i><span>Export</span></button>
+</div>
+</div>
+<div id="notice" role="alert" hidden><span></span><button class="icon" aria-label="Dismiss error">×</button></div>
+<div class="workspace">
+<section class="panel" id="visual" aria-label="Cup simulator">
+<div id="simulator">
+<canvas id="scene" tabindex="0" aria-label="Virtual SO-101. Drag the cup to move it. Drag elsewhere or use arrow keys to orbit."></canvas>
+<div class="floating topleft"><span class="badge"><span class="led"></span><span id="status">Simulation</span></span></div>
+<div class="floating view" id="view-controls">
+<button class="view-option" data-view="desk" aria-pressed="true">3D</button>
+<button class="view-option" data-view="top">Top</button>
+<button class="view-option" data-view="lid">Lid</button>
+<button class="view-option" data-view="rim">Rim</button>
+<button class="view-option" data-view="wrist" title="Uncalibrated virtual wrist camera">Wrist</button>
+</div>
+<div id="target-label">CUP<span></span></div>
+<div class="floating bottomleft"><span id="drag-tip" class="hint"><i data-icon="drag"></i>Drag cup or orbit</span></div>
+<div class="floating bottomright"><button class="glass" id="edit-cup"><i data-icon="target"></i>Move cup</button></div>
+<div class="floating film" id="film" hidden>
+<button id="replay" aria-label="Replay last attempt" title="Replay last attempt"><i data-icon="replay"></i></button>
+<input id="scrub" type="range" min="0" max="1000" value="0" aria-label="Review simulated attempt"/>
+<button id="at-grip">Grip</button><button id="at-rim">Rim</button>
+</div>
+</div>
+</section>
+<aside class="panel controller" aria-label="Next simulated attempt">
+<div>
+<div class="line"><span id="stage" class="eyebrow"></span><label class="quick"><input type="checkbox" id="quick"> Fast round</label></div>
+<h2 id="next-title" aria-live="polite">Preparing scene</h2>
+<p id="next-note"></p>
+<div id="params" class="params">
+<div><span>Pill length</span><strong id="pill-mm"></strong><span>mm</span></div>
+<div><span>Opening</span><strong id="cup-mm"></strong><span>mm inside</span></div>
+<div><span>Rim height</span><strong id="height-mm"></strong><span>mm</span></div>
+</div></div>
+<div id="coach-block">
+<div class="line"><span class="micro" id="advisor"><i data-icon="pulse"></i>Local feedback</span><button id="edit-plan" class="textbtn">Adjust</button></div>
+<p id="advice"></p>
+</div>
+<div class="controls"><button id="primary" class="primary" disabled>Loading…</button><button id="auto" class="secondary" disabled>Run a round</button></div>
+</aside>
+</div>
+<div class="line provenance"><span id="basis"></span><button class="textbtn" id="edit-profile">Check dimensions <i data-icon="next"></i></button></div>
+      <div class="metrics">
+        <section class="panel scores">
+          <div class="line">
+            <h3>Clean entries</h3>
+            <span id="round" class="micro">Round 01</span>
+          </div>
+          <div class="scoreline">
+            <b id="hit-count">0</b><span>/ 10</span
+            ><small id="count-text">0 throws</small>
+          </div>
+          <ol id="score-strip" aria-label="Current round"></ol>
+        </section>
+        <section class="panel chart">
+          <div class="line">
+            <h3>Rim centre error</h3>
+            <span class="micro" id="distance-label">mm</span>
+          </div>
+          <div
+            id="graph"
+            aria-label="Projected distance to cup centre at rim height"
+          ></div>
+        </section>
+        <section class="panel last">
+          <div class="line">
+            <h3>Rim crossing</h3>
+            <span id="result" class="tag">Waiting</span>
+          </div>
+          <div class="landing-body">
+            <svg
+              id="scatter"
+              viewBox="0 0 130 90"
+              aria-label="Projected rim crossing from above"
+            ></svg>
+            <div id="last-text"></div>
+          </div>
+        </section>
+      </div>
+      <section class="panel history">
+        <div class="line">
+          <div class="inline">
+            <h3>Attempt log</h3>
+            <span class="micro" id="log-count"></span>
+          </div>
+          <button class="subtle" id="all-records">All rounds</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Attempt</th>
+                <th>Result</th>
+                <th>Distance</th>
+                <th>Range</th>
+                <th>Lateral</th>
+                <th>Exercise</th>
+                <th>Opening</th>
+                <th>Rim height</th>
+                <th>First contact</th>
+              </tr>
+            </thead>
+            <tbody id="log"></tbody>
+          </table>
+          <p id="log-empty">Measurements will appear after a simulated attempt.</p>
+        </div>
+      </section>
+
+<section class="notes panel">
+<h3>How a clean entry is scored</h3>
+<p>The full pill must clear the circular opening on its way down. Touching the lip or the outside wall is a miss. The replay stops at first contact. It cannot establish that the pill stays inside.</p>
+<p>The outline shows the pill’s cross-section when its centre would reach rim height in free flight. The dots show projected centres, even when the lip or wall interrupts flight. The learner uses this projected error. A low throw has no crossing point.</p>
+<p>The virtual pickup assumes the pill stays held. The fingers and wrist view are approximate. Desk positions are illustrative. No live camera, arm or cloud connection.</p>
+</section>
+<footer><span>Throw Again &nbsp; / &nbsp; Silver Lane</span><span>SO-101 · Virtual desk</span></footer>
+</main>
+<dialog id="modal"><form id="edit-form" method="dialog">
+<div class="line"><h2 id="dialog-title"></h2><button type="button" id="close-dialog" class="icon" aria-label="Close"><i data-icon="close"></i></button></div>
+<div id="dialog-body"></div>
+<p role="alert" id="form-error" hidden></p>
+<div class="dialog-actions"><button type="button" class="thin" id="cancel">Cancel</button><button class="primary" id="accept">Apply</button></div>
+</form></dialog>
+</body></html>

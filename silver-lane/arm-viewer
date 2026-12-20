@@ -1,0 +1,39 @@
+#!/bin/sh
+# Serve Hebbian's full viewer for a confirmed assignment on this Mac only.
+set -eu
+cd "$(dirname "$0")"
+root="$PWD"
+
+if [ "$#" -lt 1 ] || [ "$#" -gt 2 ] || [ "${1:-}" = "--help" ]; then
+    echo 'Usage: ./arm-viewer ROBOT_ID [ARM_NAME_OR_ID]'
+    echo 'Use ./arm-check first. Set RUA_API_URL for an organiser-supplied API.'
+    echo 'The viewer includes live controls and can operate every assigned arm on the robot.'
+    if [ "${1:-}" = "--help" ]; then exit 0; fi
+    exit 2
+fi
+if [ ! -s .rua-tools/rua/dist/viewer/index.html ]; then
+    echo 'The viewer is not built yet. Use ./arm-check for read-only access.' >&2
+    exit 1
+fi
+
+export RUA_EXECUTABLE="$root/.venv/bin/hebbian-rua"
+if [ -z "${RUA_API_URL:-}" ]; then
+    RUA_API_URL=$("$RUA_EXECUTABLE" auth status | jq -er .api_url)
+    export RUA_API_URL
+fi
+case "$RUA_API_URL" in
+    https://*|http://127.0.0.1:*|http://localhost:*|http://\[::1\]:*) ;;
+    *) echo "Hebbian's viewer needs HTTPS or a local loopback API. Use ./arm-check for an assigned LAN endpoint." >&2; exit 1 ;;
+esac
+if [ "$#" -eq 2 ]; then
+    ./arm-check --robot "$1" --arm "$2"
+    echo "The viewer opens the entire robot. Verify Selected arm and Arms for this run before using controls."
+else
+    ./arm-check --robot "$1"
+fi
+
+export AGENT_HOST=127.0.0.1
+export PATH="$root/.rua-tools/node/bin:$root/.venv/bin:$PATH"
+unset HEBBIAN_RUA_BEARER_COMMAND AGENT_ALLOWED_ORIGINS
+cd .rua-tools/rua
+exec node --import tsx --conditions=development examples/typescript/viewer/server/src/main.ts --api-url "$RUA_API_URL" --robot "$1"

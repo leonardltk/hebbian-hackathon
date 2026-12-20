@@ -1,0 +1,36 @@
+Throw Again display assets
+
+SO-101 URDF and display mesh geometry
+The Robot Studio, SO-ARM100, upstream revision
+a758567c3978dfeefe282ede0500085a48fe8f78
+https://github.com/TheRobotStudio/SO-ARM100
+
+The stock model came through Hebbian Robotics SO-101 revision
+cebc667f5c8df182d08f248ce0760b8e4e2e71a0
+https://github.com/Hebbian-Robotics/so101
+as pinned by Hebbian RUA v0.3.0. See so101-license.txt for Apache 2.0.
+The source display meshes were decimated and their URDF paths flattened.
+Throw Again converts stock robot.urdf transforms and meshes into arm.json
+and arm.bin.gz. scripts/pack_arm.py removes duplicate vertices, writes
+indexed triangles and compresses the binary. The runtime computes creased
+normals and applies its own materials. No optional soft-gripper CAD is included.
+The offline cup simulator replaces the visible wrist housing, fingers and
+camera with an original geometric approximation in web/cup-scene.js.
+The model coordinates require physical verification for each arm.
+
+Three.js r187 (npm three@0.187.0), including BufferGeometryUtils
+Copyright © 2010-2026 three.js authors. See three-license.txt for MIT.
+https://github.com/mrdoob/three.js
+The minified ES module exports a subset of Three.js. To rebuild it, use
+esbuild 0.28.2 and scripts/three.mjs with the Three.js package on NODE_PATH.
+Run esbuild scripts/three.mjs --bundle --minify --format=esm --legal-comments=none --outfile=web/assets/three.js
+To regenerate arm assets, place the prepared RUA v0.3.0 checkout under
+.rua-tools/rua with its stock model files under robots/so101, install the
+checkout's Node dependencies and run .venv/bin/python scripts/pack_arm.py.
+
+Geist and Geist Mono variable Latin WOFF2 fonts
+Copyright 2024 The Geist Project Authors. See geist-license.txt and
+mono-license.txt for the SIL Open Font License 1.1.
+https://github.com/vercel/geist-font
+Packaged by @fontsource-variable/geist and @fontsource-variable/geist-mono
+version 5.3.1. The bundled font files use the Latin subset, normal style.

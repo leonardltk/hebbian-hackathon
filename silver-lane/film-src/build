@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+mkdir -p /private/tmp/silver-lane-film
+clang++ -O3 -ffast-math -std=c++17 -fobjc-arc -framework Foundation -framework Metal metal.mm -o /private/tmp/silver-lane-film/light

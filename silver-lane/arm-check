@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""Read-only SO-101 discovery and feedback check using the local Hebbian CLI."""
+
+import argparse
+import json
+import math
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+from urllib.parse import urlsplit
+
+CLI = Path(__file__).resolve().parent / ".venv" / "bin" / "hebbian-rua"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--api-url", help="RUA API origin supplied by the organiser")
+    parser.add_argument("--workspace", help="filter the list by workspace name or ID")
+    parser.add_argument("--robot", help="exact robot ID from the list")
+    parser.add_argument("--arm", help="unique arm ID, or the name or role with --robot")
+    args = parser.parse_args()
+    if not CLI.is_file():
+        sys.exit("Missing RUA CLI. See the setup steps in ARM.md.")
+
+    env = dict(os.environ, HEBBIAN_NO_UPDATE_CHECK="1")
+    env.pop("RUA_ROBOT", None)
+    api_url = args.api_url or env.get("RUA_API_URL")
+    if api_url:
+        try:
+            url = urlsplit(api_url)
+            _ = url.port
+        except ValueError:
+            parser.error("Invalid API origin or port.")
+        if (
+            url.scheme not in ("http", "https")
+            or not url.hostname
+            or url.username is not None
+            or url.path not in ("", "/")
+            or url.query
+            or url.fragment
+        ):
+            parser.error("Use just the API origin, without credentials, query or path.")
+        # Never forward a token from a different API to an ad hoc venue URL.
+        if api_url.rstrip("/") != env.get("RUA_API_URL", "").rstrip("/"):
+            env.pop("RUA_API_TOKEN", None)
+        env["RUA_API_URL"] = api_url
+
+    def read(*command):
+        try:
+            result = subprocess.run(
+                [str(CLI), *command, "--raw"],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                text=True,
+                capture_output=True,
+                timeout=12,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            sys.exit(
+                "RUA did not respond within 12 seconds. Check the organiser's API URL."
+            )
+        if result.returncode:
+            message = result.stderr.strip()
+            if env.get("RUA_API_TOKEN"):
+                message = message.replace(env["RUA_API_TOKEN"], "[redacted]")
+            print(message, file=sys.stderr)
+            sys.exit(result.returncode)
+        return json.loads(result.stdout)
+
+    if not env.get("RUA_API_URL"):
+        # Pin discovery and feedback to the same hosted API, ignoring old selections.
+        try:
+            status = read("auth", "status")
+        except SystemExit:
+            print(
+                "For cloud access run .venv/bin/rua auth login. For a local server supply --api-url.",
+                file=sys.stderr,
+            )
+            raise
+        env["RUA_API_URL"] = status["api_url"]
+
+    workspace = ["--workspace", args.workspace] if args.workspace else []
+    robots = read("arms", "robots", *workspace)
+    if not robots:
+        if args.workspace:
+            assigned = read("arms", "list", *workspace)
+            if assigned:
+                for arm in assigned:
+                    print(
+                        f"Assigned arm: {arm['name']} ({arm['id']})  robot={arm.get('robot_id') or 'pending'}"
+                    )
+                sys.exit(
+                    "An arm is assigned but no robot is visible. Ask the organiser to check the controller mapping."
+                )
+            sys.exit("Workspace found, no arm allocated yet.")
+        sys.exit(
+            "No assigned robots visible. Confirm account, workspace invite and allocation."
+        )
+    if not args.robot and not args.arm:
+        for robot in robots:
+            print(
+                f"{robot['id']}  {robot.get('location_name') or robot.get('alias') or ''}  "
+                f"{robot['readiness']}  reservation={robot['reservation']}"
+            )
+            for arm in robot["arms"]:
+                print(
+                    f"  {arm['name']}  id={arm['id']}  role={arm['role']}  mode={arm.get('mode')}  "
+                    f"fresh={arm['feedback_fresh']}  age_ms={arm.get('feedback_age_ms')}"
+                )
+        print(
+            "Confirm the desk mapping, then rerun with --robot ID. For two arms add --arm NAME."
+        )
+        return
+
+    if args.robot:
+        matches = [r for r in robots if r["id"] == args.robot]
+    else:
+        matches = [r for r in robots if any(a["id"] == args.arm for a in r["arms"])]
+    if len(matches) != 1:
+        sys.exit(
+            "Robot or arm ID not uniquely listed. Rerun without selectors and check the assignment."
+        )
+    robot = matches[0]
+    arms = [
+        a
+        for a in robot["arms"]
+        if not args.arm or args.arm in (a["name"], a["id"], a["role"])
+    ]
+    if len(arms) != 1:
+        sys.exit("No unique arm. Use --arm with your confirmed arm name or ID.")
+    arm = arms[0]
+    print(
+        f"Robot {robot['id']}  arm {arm['name']} ({arm['id']})  role={arm['role']}  "
+        f"{robot['readiness']}  reservation={robot['reservation']}  "
+        f"control permission={robot['can_control']}",
+        flush=True,
+    )
+    if robot["readiness"] == "offline" or not arm["feedback_fresh"]:
+        sys.exit(
+            "Assigned but feedback is offline or stale. Ask the organiser to check the Pi and arm power."
+        )
+
+    def snapshot():
+        state = read("state", "--robot", robot["id"])
+        # RUA uses the controller role as the state and command key.
+        selected = [a for a in state["arms"] if a["arm"] == arm["role"]]
+        if len(selected) != 1:
+            sys.exit("State does not match the selected arm. Recheck the assignment.")
+        sample = selected[0]
+        if not sample["measured_joints"] or not sample.get("sampled_unix_nano"):
+            sys.exit("State received, but a measured joint sample is missing.")
+        return sample
+
+    first = snapshot()
+    time.sleep(0.35)
+    sample = snapshot()
+    elapsed = int(sample["sampled_unix_nano"]) - int(first["sampled_unix_nano"])
+    print(
+        "Joint angles (degrees):",
+        [round(math.degrees(x), 2) for x in sample["measured_joints"]],
+    )
+    print("Gripper opening (0–1):", sample.get("gripper_opening"))
+    print("Mode:", sample["mode"], "  sample (ns):", sample["sampled_unix_nano"])
+    for key in ("fault", "interlocks", "active_trip", "recovery_issue"):
+        if sample.get(key):
+            print(key, json.dumps(sample[key]))
+    if robot.get("cameras") is not None:
+        print(
+            "Robot cameras:",
+            ", ".join(
+                f"{c['name']} ({'available' if c['available'] else 'unavailable'})"
+                for c in robot["cameras"]
+            )
+            or "none listed",
+        )
+    if elapsed <= 0:
+        sys.exit(
+            "Two samples did not advance. Live feedback unconfirmed. Recheck the controller."
+        )
+    print(
+        f"Feedback advanced {elapsed / 1e6:.0f} ms. No session started or motion requested."
+    )
+
+
+if __name__ == "__main__":
+    main()

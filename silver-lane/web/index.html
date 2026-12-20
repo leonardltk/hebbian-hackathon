@@ -1,0 +1,405 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#101215" />
+    <title>Throw Again · Silver Lane</title>
+    <link rel="icon" href="/icon.svg" />
+    <link
+      rel="preload"
+      href="/assets/geist.woff2"
+      as="font"
+      type="font/woff2"
+      crossorigin
+    />
+    <link rel="stylesheet" href="/style.css" />
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body>
+    <header>
+      <div class="wrap topbar">
+        <div class="brand">
+          <img src="/icon.svg" alt="" width="36" height="36" />Throw Again<span
+            >Silver Lane</span
+          >
+        </div>
+        <nav aria-label="Throw mode">
+          <button data-mode="sim" aria-pressed="true">
+            <i data-icon="cube"></i>Simulator
+          </button>
+          <button data-mode="camera"><i data-icon="camera"></i>Webcam</button>
+          <button data-mode="live"><i data-icon="arm"></i>Live arm</button>
+        </nav>
+        <div class="tools">
+          <button
+            class="icon"
+            id="help"
+            aria-label="Setup guide"
+            title="Setup guide"
+          >
+            <i data-icon="help"></i>
+          </button>
+          <button class="thin" id="settings">
+            <i data-icon="sliders"></i>Settings
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <main class="wrap" id="main">
+      <div id="live-bar" hidden>
+        <div>
+          <b id="desk-name">Live arm locked</b
+          ><span id="hardware-status"></span>
+        </div>
+        <button class="stop" id="stop"><i data-icon="stop"></i>Stop arm</button>
+      </div>
+      <div class="line titleline">
+        <div class="inline">
+          <h1 id="mode-title">Practice lane</h1>
+          <span id="context" class="tag">Simulation</span>
+          <a id="cup-link" href="/cup.html" title="Offline pill and cup simulator">Cup simulator <i data-icon="next"></i></a>
+        </div>
+        <div class="inline smallgap">
+          <a
+            id="study-link"
+            class="subtle"
+            href="/objects.html"
+            aria-label="Pill and cup study"
+            title="Offline pill and cup study"
+            ><i data-icon="cube"></i><span>Pill &amp; cup</span></a
+          >
+          <button id="reset" class="subtle">
+            <i data-icon="reset"></i><span>Reset session</span>
+          </button>
+          <a id="export" class="subtle" href="/api/sim/export" download
+            ><i data-icon="export"></i><span>Export data</span></a
+          >
+        </div>
+      </div>
+      <div id="notice" role="alert" hidden>
+        <span></span><button class="icon" aria-label="Dismiss error">×</button>
+      </div>
+      <div class="workspace">
+        <section id="visual" class="panel" aria-label="Throwing lane">
+          <div id="simulator">
+            <canvas
+              id="scene"
+              aria-label="SO-101 3D simulation. Drag the box to set a new target."
+            ></canvas>
+            <div class="floating topleft">
+              <div class="badge">
+                <span class="led"></span><span id="status">SO-101</span>
+              </div>
+            </div>
+            <div id="view-controls" class="floating view">
+              <button class="view-option" id="side" aria-pressed="true">
+                3D
+              </button>
+              <button class="view-option" id="overhead" aria-pressed="false">
+                Top
+              </button>
+            </div>
+            <div id="target-label">BOX <span></span></div>
+            <div class="floating bottomleft">
+              <span class="hint" id="drag-tip"
+                ><i data-icon="drag"></i>Drag the box to move it</span
+              >
+            </div>
+            <button
+              class="glass floating"
+              id="replay"
+              title="Replay the last simulated throw"
+              hidden
+            >
+              <i data-icon="replay"></i>Replay
+            </button>
+            <div class="floating bottomright">
+              <button class="glass" id="edit-box">
+                <i data-icon="target"></i>Set target
+              </button>
+            </div>
+          </div>
+          <div id="webcam" hidden>
+            <video id="video" muted playsinline hidden></video>
+            <div id="no-camera" class="empty">
+              <div class="illus"><i data-icon="camera"></i></div>
+              <h2>Connect the overhead camera</h2>
+              <p>
+                Plug the USB webcam into this laptop. Keep the mat, box and
+                landing area in view.
+              </p>
+              <button class="primary" id="connect">
+                <i data-icon="camera"></i>Start camera
+              </button>
+              <small>Video stays in this browser. No microphone.</small>
+            </div>
+            <div id="camera-surface" hidden>
+              <div id="frame-wrap">
+                <span id="camera-rate" class="badge" hidden></span>
+                <canvas
+                  id="feed"
+                  aria-label="Webcam calibration and landing review"
+                ></canvas>
+              </div>
+              <div id="camera-instructions" class="hint"></div>
+              <div id="review-film" hidden>
+                <button
+                  id="prev-frame"
+                  class="icon"
+                  aria-label="Previous frame"
+                >
+                  <i data-icon="back"></i>
+                </button>
+                <input
+                  id="frame-index"
+                  type="range"
+                  aria-label="Review buffered camera frames"
+                  min="0"
+                  max="0"
+                  value="0"
+                />
+                <button id="next-frame" class="icon" aria-label="Next frame">
+                  <i data-icon="next"></i>
+                </button>
+                <span id="frame-time"></span>
+              </div>
+              <div id="camera-tools">
+                <select id="device" aria-label="Camera"></select>
+                <button id="mat" class="thin">
+                  <i data-icon="scan"></i>Mat
+                </button>
+                <button id="mark" class="thin">
+                  <i data-icon="target"></i>Box
+                </button>
+                <button id="colour" class="thin">
+                  <span id="swatch"></span>Prop
+                </button>
+                <button
+                  id="close-camera"
+                  class="icon"
+                  aria-label="Disconnect camera"
+                  title="Disconnect camera"
+                >
+                  <i data-icon="power"></i>
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <aside class="panel controller" aria-label="Next attempt">
+          <div id="throw-panel">
+            <div class="line">
+              <span class="eyebrow" id="stage">Warm-up</span
+              ><button class="textbtn" id="skip">
+                Skip drops <i data-icon="skip"></i>
+              </button>
+            </div>
+            <h2 id="next-title" aria-live="polite">Preparing lane</h2>
+            <p id="next-note"></p>
+            <ol id="setup-steps" hidden>
+              <li>
+                <b>Mat</b
+                ><span>Measure the flat area and tap its four corners.</span>
+              </li>
+              <li>
+                <b>Box</b><span>Mark two opposite corners of the opening.</span>
+              </li>
+              <li>
+                <b>Prop</b
+                ><span
+                  >Sample one soft prop in the actual light, then clear the
+                  mat.</span
+                >
+              </li>
+            </ol>
+            <div class="params" id="params">
+              <div>
+                <span>Swing cap</span><strong id="speed">—</strong
+                ><span id="speed-unit">rad/s</span>
+              </div>
+              <div>
+                <span>Release</span><strong id="release">—</strong
+                ><span id="release-unit">of swing</span>
+              </div>
+              <div>
+                <span>Aim</span><strong id="aim">—</strong
+                ><span id="aim-unit">pan</span>
+              </div>
+            </div>
+          </div>
+          <div id="coach-block">
+            <div class="line">
+              <span class="micro" id="advisor"
+                ><i data-icon="pulse"></i>Local feedback</span
+              ><button class="textbtn" id="coach">
+                <i data-icon="stars"></i>Ask Astra
+              </button>
+            </div>
+            <p id="advice" hidden></p>
+          </div>
+          <div id="camera-step" hidden>
+            <button id="reuse" class="thin">
+              <i data-icon="scan"></i>Use webcam calibration
+            </button>
+          </div>
+          <div class="controls">
+            <button id="primary" class="primary" disabled>Loading…</button>
+            <button id="auto" class="secondary">
+              <i data-icon="fast"></i>Run a round
+            </button>
+          </div>
+          <div id="review" hidden>
+            <button id="confirm" class="primary">Save landing</button>
+            <div class="pair">
+              <button id="in" class="thin">In the box</button
+              ><button id="out" class="thin">Missed</button>
+            </div>
+            <button class="subtle" id="discard">Discard attempt</button>
+          </div>
+        </aside>
+      </div>
+      <section id="arm-panel" class="panel" hidden>
+        <div class="line">
+          <h2><i data-icon="arm"></i>Arm setup</h2>
+          <div class="inline arm-buttons">
+            <button class="thin" id="wrist-toggle" hidden>
+              <i data-icon="camera"></i>Show wrist view
+            </button>
+            <button class="thin" id="discover">
+              <i data-icon="cloud"></i>Check Hebbian Cloud
+            </button>
+          </div>
+        </div>
+        <div id="wrist-view" hidden>
+          <div id="wrist-screen">
+            <img id="wrist-frame" alt="Wrist camera" hidden />
+          </div>
+          <div>
+            <strong>Gripper view</strong>
+            <p id="wrist-state" role="status"></p>
+            <p>
+              For checking the grip only. Video may lag. The overhead webcam
+              measures landings.
+            </p>
+          </div>
+        </div>
+        <p id="arm-guidance"></p>
+        <div id="robots"></div>
+        <div id="desk-tools" hidden>
+          <div id="arm-sample"></div>
+          <div class="observers" id="observers" hidden>
+            <span id="roster"></span
+            ><button class="thin" id="agree">Confirm handover</button>
+          </div>
+          <div class="operations">
+            <button data-op="read">Read state</button
+            ><button data-op="finish">Teach finish</button
+            ><button data-op="load">Teach load</button>
+            <button data-op="enable">Enable hold</button
+            ><button data-op="open">Open</button
+            ><button data-op="dry">Dry swing</button>
+            <button data-op="return">Return to load</button
+            ><button data-op="grip">Grip</button>
+            <button data-op="disable">Home &amp; disable</button
+            ><button data-op="unlock">Acknowledge stop</button>
+          </div>
+        </div>
+      </section>
+      <div class="metrics">
+        <section class="panel scores">
+          <div class="line">
+            <h3>Box hits</h3>
+            <span id="round" class="micro">Round 01</span>
+          </div>
+          <div class="scoreline">
+            <b id="hit-count">0</b><span>/ 10</span
+            ><small id="count-text">0 throws</small>
+          </div>
+          <ol id="score-strip" aria-label="Current round"></ol>
+        </section>
+        <section class="panel chart">
+          <div class="line">
+            <h3>Distance to centre</h3>
+            <span class="micro" id="distance-label">mm</span>
+          </div>
+          <div
+            id="graph"
+            aria-label="Distance to box centre over this round"
+          ></div>
+        </section>
+        <section class="panel last">
+          <div class="line">
+            <h3>Last landing</h3>
+            <span id="result" class="tag">Waiting</span>
+          </div>
+          <div class="landing-body">
+            <svg
+              id="scatter"
+              viewBox="0 0 130 90"
+              aria-label="Landing map seen from above"
+            ></svg>
+            <div id="last-text"></div>
+          </div>
+        </section>
+      </div>
+      <section class="panel history">
+        <div class="line">
+          <div class="inline">
+            <h3>Attempt log</h3>
+            <span class="micro" id="log-count"></span>
+          </div>
+          <button class="subtle" id="all-records">All rounds</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Attempt</th>
+                <th>Result</th>
+                <th>Distance</th>
+                <th>Range</th>
+                <th>Lateral</th>
+                <th>Speed cap</th>
+                <th>Release</th>
+                <th>Aim</th>
+                <th>Source</th>
+              </tr>
+            </thead>
+            <tbody id="log"></tbody>
+          </table>
+          <p id="log-empty">Measurements will appear after your first drop.</p>
+        </div>
+      </section>
+      <footer>
+        <span>Silver Lane <b>/</b> SO-101</span
+        ><span id="route">Simulation on this laptop</span>
+      </footer>
+    </main>
+    <dialog id="modal">
+      <form method="dialog" id="modal-form">
+        <div class="line">
+          <h2 id="dialog-title"></h2>
+          <button
+            type="button"
+            id="close-dialog"
+            class="icon"
+            aria-label="Close"
+          >
+            <i data-icon="close"></i>
+          </button>
+        </div>
+        <div id="dialog-body"></div>
+        <div class="dialog-actions">
+          <button type="button" id="stop-dialog" class="stop" hidden>
+            Stop arm</button
+          ><button type="button" id="cancel" class="thin">Cancel</button
+          ><button class="primary" id="accept">Done</button>
+        </div>
+      </form>
+    </dialog>
+    <div id="toast" role="status" hidden></div>
+  </body>
+</html>

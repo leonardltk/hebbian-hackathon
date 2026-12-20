@@ -1,0 +1,11 @@
+.venv/
+.rua-tools/
+.env
+.env.*
+!.env.example
+__pycache__/
+.throw-again/
+.ruff_cache/
+.pytest_cache/
+node_modules/
+.DS_Store
