@@ -14,6 +14,20 @@ WRIST = (320, 240)
 BENCH = (1920, 1080)
 
 
+def calibrated_image(jpeg, size):
+    """Preserve the full field of view. Never stretch or crop a new camera."""
+    with Image.open(io.BytesIO(jpeg), formats=("JPEG",)) as src:
+        if src.width * size[1] != src.height * size[0]:
+            raise Unobserved(
+                f"Cloud image {src.width} x {src.height} differs from the calibrated "
+                f"{size[0]} x {size[1]} aspect ratio. Register the new view."
+            )
+        rgb = src.convert("RGB")
+        if rgb.size != size:
+            rgb = rgb.resize(size, Image.Resampling.LANCZOS)
+        return np.asarray(rgb)
+
+
 def decode(data: bytes, size: tuple[int, int]) -> np.ndarray:
     with Image.open(io.BytesIO(data), formats=("JPEG",)) as source:
         if source.size != size:

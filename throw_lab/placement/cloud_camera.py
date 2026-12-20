@@ -1,32 +1,29 @@
 """Timestamped workspace observations from the same RUA robot as the wrist."""
 
 import asyncio
-import io
+import base64
 import time
 from contextlib import suppress
 
-import numpy as np
 from hebbian_rua import HttpError
-from hebbian_rua.client.server_types import CameraUnavailable
-from PIL import Image
+from hebbian_rua.client.server_types import CameraJpeg, CameraUnavailable
 
 from ..trials.vision import Unobserved
-from .bench_images import BENCH
+from .bench_images import BENCH, calibrated_image
+from .bench_io import WristRig
 from .journal import save
 
 
-def calibrated_image(jpeg, size):
-    """Preserve the full field of view. Never stretch or crop a new camera."""
-    with Image.open(io.BytesIO(jpeg), formats=("JPEG",)) as src:
-        if src.width * size[1] != src.height * size[0]:
-            raise Unobserved(
-                f"Cloud image {src.width} x {src.height} differs from the calibrated "
-                f"{size[0]} x {size[1]} aspect ratio. Register the new view."
-            )
-        rgb = src.convert("RGB")
-        if rgb.size != size:
-            rgb = rgb.resize(size, Image.Resampling.LANCZOS)
-        return np.asarray(rgb)
+class MissingCaptureTime(Unobserved):
+    """Only diagnostic use is possible without publisher capture times."""
+
+    def __init__(self, observation, missing):
+        self.observation = observation
+        super().__init__(
+            "RUA Cloud omitted capture times for "
+            + ", ".join(missing)
+            + ". Check publisher timestamps. Retrieval times cannot verify motion."
+        )
 
 
 class CloudCamera:
@@ -38,6 +35,7 @@ class CloudCamera:
         self.preview = preview
         self.viewer = None
         self.reader = None
+        self.paired_source = None
         self.changed = asyncio.Event()
         self.latest = None
         self.index = 0
@@ -54,11 +52,22 @@ class CloudCamera:
             self.log.event("setup", "camera_wait", reason=reason)
             self.last_issue = reason
 
+    async def _startup_read(self, read, *args, **kwargs):
+        """Back off on throttled camera reads only, before admitting any frame."""
+        for delay in (5.5, 11, None):
+            try:
+                return await read(*args, **kwargs)
+            except HttpError as exc:
+                if self.index or exc.status != 429 or delay is None:
+                    raise
+                self.waiting("camera_throttled")
+                await asyncio.sleep(delay)
+
     async def discover(self):
         wrist = self.identity.wrist
         while True:
             try:
-                robot = await self.client.describe_robot()
+                robot = await self._startup_read(self.client.describe_robot)
                 if (
                     robot.robot != self.identity.profile
                     or self.identity.arm not in robot.arms
@@ -132,14 +141,81 @@ class CloudCamera:
                 self.viewer.kill()
                 await self.viewer.wait()
 
+    def _preview(self, jpeg):
+        if self.viewer and self.viewer.returncode is None:
+            stream = self.viewer.stdin
+            if stream.transport.get_write_buffer_size() == 0:
+                with suppress(BrokenPipeError, ConnectionResetError):
+                    stream.write(len(jpeg).to_bytes(4, "big") + jpeg)
+
+    async def _timed_observation(self):
+        started = time.monotonic_ns()
+        obs = await self.paired_source.observation()
+        return obs, time.time_ns(), time.monotonic_ns() - started
+
+    async def _frame(self):
+        # Select the source before admitting any image. A later clock loss
+        # must stop the cycle, even if another route is available.
+        if self.paired_source is None:
+            frame = await self._startup_read(
+                self.client.camera_jpeg, self.name, maximum_bytes=16_000_000
+            )
+            if self.index or frame.captured_at_unix_ns is not None:
+                return frame
+            self.paired_source = WristRig(self.client, self.identity, self)
+            self.log.event("setup", "workspace_observation", camera=self.name)
+        seen = {name: set() for name in self.paired_source.required_cameras}
+        previous = None
+        for attempt in range(3):
+            try:
+                obs, received, elapsed = await self._startup_read(
+                    self._timed_observation
+                )
+            except HttpError as exc:
+                if previous is None or exc.status != 429:
+                    raise
+                raise previous from exc
+            missing = [
+                name
+                for name, frame in obs.cameras.items()
+                if not frame.captured_at_unix_ns or int(frame.captured_at_unix_ns) <= 0
+            ]
+            if not missing:
+                break
+            if self.index:
+                raise MissingCaptureTime(obs, missing)
+            # A new receipt can show a changing feed, never a post-motion exposure.
+            for name, frame in obs.cameras.items():
+                seen[name].add(frame.jpeg_base64)
+            self.log.event(
+                "setup",
+                "camera_receipt",
+                received_at_unix_ns=received,
+                round_trip_ms=round(elapsed / 1e6, 1),
+                distinct_images={name: len(values) for name, values in seen.items()},
+                missing_capture_times=missing,
+            )
+            if self.viewer:
+                self._preview(
+                    base64.b64decode(obs.cameras[self.name].jpeg_base64, validate=True)
+                )
+            previous = MissingCaptureTime(obs, missing)
+            if attempt == 2:
+                raise previous
+            await asyncio.sleep(0.75)
+        raw = obs.cameras[self.name]
+        return CameraJpeg(
+            base64.b64decode(raw.jpeg_base64, validate=True),
+            tuple(raw.retrieved_between_unix_seconds),
+            int(raw.captured_at_unix_ns),
+        )
+
     async def _read(self):
         advanced = time.monotonic()
         try:
             while True:
                 try:
-                    frame = await self.client.camera_jpeg(
-                        self.name, maximum_bytes=16_000_000
-                    )
+                    frame = await self._frame()
                 except (
                     CameraUnavailable,
                     ConnectionError,
@@ -157,7 +233,7 @@ class CloudCamera:
                     await asyncio.sleep(0.5)
                     continue
                 ns = frame.captured_at_unix_ns
-                if not ns:
+                if not ns or ns < 0:
                     raise Unobserved("RUA did not timestamp the workspace image")
                 if self.latest and ns < self.latest.captured_at_unix_ns:
                     raise Unobserved("Workspace camera timestamp moved backwards")
@@ -178,13 +254,7 @@ class CloudCamera:
                     else:
                         self.recording.append((self.index, frame))
                 self.changed.set()
-                if self.viewer and self.viewer.returncode is None:
-                    stream = self.viewer.stdin
-                    if stream.transport.get_write_buffer_size() == 0:
-                        with suppress(BrokenPipeError, ConnectionResetError):
-                            stream.write(
-                                len(frame.jpeg).to_bytes(4, "big") + frame.jpeg
-                            )
+                self._preview(frame.jpeg)
                 if self.recording is None:
                     await asyncio.sleep(0.18)
         finally:

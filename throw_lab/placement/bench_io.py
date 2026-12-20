@@ -15,8 +15,7 @@ from hebbian_rua.client.contract.server_api import ArmMode, ObservationRequest
 
 from ..trials.jobs import ready
 from ..trials.vision import Unobserved
-from .bench_images import BENCH, WRIST, decode
-from .cloud_camera import calibrated_image
+from .bench_images import BENCH, WRIST, calibrated_image, decode
 from .journal import save
 from .sensors import Frame
 
@@ -48,8 +47,8 @@ class WristRig:
     def barrier(self, held_ns):
         return held_ns
 
-    async def paired(self):
-        """Read one RUA observation. The caller checks the sample before use."""
+    async def observation(self):
+        """Validate the selected devices before inspecting image timing."""
         ident = self.identity
         obs = (await self.client.capture_observation(self.selection)).root
         if obs.status in (
@@ -68,6 +67,12 @@ class WristRig:
         arm = obs.state.arms[0]
         if arm.revision != ident.revision:
             raise Unobserved("Station hardware revision changed")
+        return obs
+
+    async def paired(self):
+        """Read one RUA observation. The caller checks the sample before use."""
+        obs = await self.observation()
+        arm = obs.state.arms[0]
         if self.workspace:
             stamp = obs.cameras[self.workspace.name].captured_at_unix_ns
             if not stamp:
@@ -77,7 +82,7 @@ class WristRig:
                 int(stamp),
                 int(arm.sampled_unix_nano.root) if arm.sampled_unix_nano else 0,
             )
-        return arm, obs.cameras[ident.wrist]
+        return arm, obs.cameras[self.identity.wrist]
 
     @staticmethod
     def decode_frame(frame):

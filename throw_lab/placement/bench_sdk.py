@@ -1,6 +1,7 @@
 """Explicit read-only preflight or one supervised standalone RUA placement."""
 
 import asyncio
+import base64
 import json
 import os
 import subprocess
@@ -14,10 +15,18 @@ from hebbian_rua.client.contract.server_api import ArmMode, HistoryQuery
 from ..trials.jobs import ready
 from ..trials.vision import Unobserved
 from .bench import BenchPlacement
+from .bench_cup import detect_cup
 from .bench_evidence import BENCH_MODEL
-from .bench_images import support
+from .bench_images import (
+    BENCH,
+    WRIST,
+    calibrated_image,
+    registration_score,
+    support,
+    workspace_pill,
+)
 from .bench_io import ExternalCamera, WristRig
-from .cloud_camera import CloudCamera
+from .cloud_camera import CloudCamera, MissingCaptureTime
 from .continuous import wait_for_pill
 from .controller import Controller
 from .decisions import Outcome, SimpleDecisions
@@ -653,6 +662,62 @@ class BenchSession:
         await self.inspect_return()
 
 
+def diagnose_untimed(log, station, observation):
+    """Keep untimed views separate from all motion and placement evidence."""
+    arm = observation.state.arms[0]
+    jaw = arm.gripper_opening
+    issues = []
+    if jaw is None or not SimpleDecisions.jaw_opened(station.rest_opening, jaw):
+        issues.append("Measured jaw opening differs from the empty-jaw reference.")
+    for name, frame in observation.cameras.items():
+        wrist = name == station.identity.wrist
+        role = "wrist" if wrist else "workspace"
+        filename = f"diagnostic-{role}.jpg"
+        try:
+            jpeg = base64.b64decode(frame.jpeg_base64, validate=True)
+            image = calibrated_image(jpeg, WRIST if wrist else BENCH)
+            (log.path / filename).write_bytes(jpeg)
+            log.event(
+                "setup",
+                "diagnostic_image",
+                camera=name,
+                file=filename,
+                captured_at_unix_ns=frame.captured_at_unix_ns,
+                retrieved_between_unix_seconds=frame.retrieved_between_unix_seconds,
+            )
+            if wrist:
+                continue
+            score = registration_score(image, station.registration)
+            rim = detect_cup(image)
+            log.event(
+                "setup",
+                "diagnostic_workspace",
+                registration_score=score,
+                rim_status=rim.status,
+                center_px=rim.center_px,
+                axes_px=rim.axes_px,
+            )
+            if score < 0.85:
+                issues.append("Fixed workspace landmarks do not match.")
+            if not rim.usable or not station.rim.same_scale(rim):
+                issues.append("Cup rim does not match the registered view.")
+            if workspace_pill(image, support(image)) is None:
+                issues.append("Cannot verify one isolated capsule on the plate.")
+        except Unobserved as exc:
+            issues.append(str(exc))
+        except (OSError, ValueError) as exc:
+            issues.append(f"Cannot check the {role} image ({type(exc).__name__}).")
+    log.event(
+        "setup",
+        "diagnostic_feedback",
+        mode=arm.mode.value,
+        jaw_normalized=jaw,
+        expected_jaw=station.rest_opening,
+        issues=issues,
+    )
+    return issues
+
+
 async def bench(
     station,
     output: Path,
@@ -720,6 +785,7 @@ async def bench(
         camera_transport="rua_cloud" if cloud_cameras else "legacy_usb",
     )
     session = None
+    diagnostic_mode = None
     issue = None
     cancelled = False
     try:
@@ -765,7 +831,11 @@ async def bench(
     except (Exception, asyncio.CancelledError) as exc:  # noqa: BLE001 - persist an operator verdict on all exits.
         # Avoid logging authenticated transport details or raw model exceptions.
         cancelled = isinstance(exc, asyncio.CancelledError)
-        if isinstance(exc, HttpError):
+        if isinstance(exc, MissingCaptureTime) and session is None:
+            diagnostic_mode = exc.observation.state.arms[0].mode.value
+            findings = diagnose_untimed(log, station, exc.observation)
+            issue = "\n".join([str(exc), *findings])
+        elif isinstance(exc, HttpError):
             issue = f"RUA HTTP {exc.status} ({http_issue(exc)})"
             log.event(
                 session.ctrl.stage if session else "setup",
@@ -796,7 +866,7 @@ async def bench(
         previous_return=previous_return,
         issue=issue or (session.app.aborted if session else None),
         task_issue=session.app.aborted if session else None,
-        last_observed_mode=session.last_mode if session else None,
+        last_observed_mode=session.last_mode if session else diagnostic_mode,
         unknown_command=session.unknown_command if session else None,
         return_job_id=session.return_job_id if session else None,
         return_phase=session.return_phase if session else None,
@@ -805,7 +875,8 @@ async def bench(
         enable_requested=bool(session and session.enable_requested),
         parked=bool(session and session.parked),
         needs_operator_review=bool(
-            session
+            diagnostic_mode is not None
+            or session
             and (
                 session.enabled
                 or session.enable_requested

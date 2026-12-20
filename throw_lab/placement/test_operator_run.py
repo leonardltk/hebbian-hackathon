@@ -16,14 +16,14 @@ class LauncherTests(unittest.TestCase):
         config = directory / "bench.json"
         config.write_text(
             json.dumps(
-                dict(
-                    station="station",
-                    station_key="abc",
-                    robot="robot",
-                    label="Bench",
-                    rehearsal="rehearsal",
-                    upright_reference="upright",
-                )
+                {
+                    "station": "station",
+                    "station_key": "abc",
+                    "robot": "robot",
+                    "label": "Bench",
+                    "rehearsal": "rehearsal",
+                    "upright_reference": "upright",
+                }
             )
         )
         (directory / "station").mkdir()
@@ -60,13 +60,13 @@ class LauncherTests(unittest.TestCase):
         if options["grasp_only"]:
             self.workspace = await options["workspace"].confirm(output / "view.jpg")
         self.raised = await options["confirm_raised"]((0, 0, 0.527))
-        return dict(
-            outcome="stopped",
-            verified_jobs=0,
-            jobs=0,
-            feedback_recoveries=0,
-            feedback_interruptions=0,
-        )
+        return {
+            "outcome": "stopped",
+            "verified_jobs": 0,
+            "jobs": 0,
+            "feedback_recoveries": 0,
+            "feedback_interruptions": 0,
+        }
 
     def test_launch_confirmation_never_prompts_or_retries_a_failed_cycle(self):
         for driver in ("astra-grasp", "astra"):
@@ -99,3 +99,23 @@ class LauncherTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "interactive terminal"):
             app.main(["--supervised"])
         self.bench.assert_not_awaited()
+
+    def test_preflight_is_noninteractive_and_never_loads_astra(self):
+        self.tty.return_value = False
+        self.bench.side_effect = None
+        self.bench.return_value = {
+            "preflight_passed": False,
+            "issue": "Camera timing unavailable",
+            "last_observed_mode": "holding",
+        }
+        with (
+            patch.dict(os.environ, clear=True),
+            patch.object(app, "dotenv_values", side_effect=AssertionError),
+        ):
+            self.assertEqual(app.main(["--preflight"]), 1)
+        self.assertFalse(self.bench.await_args.kwargs["execute"])
+        self.assertNotIn("driver", self.bench.await_args.kwargs)
+        self.input.assert_not_called()
+        with patch("sys.stderr"), self.assertRaises(SystemExit):
+            app.main(["--preflight", "--supervised"])
+        self.bench.assert_awaited_once()

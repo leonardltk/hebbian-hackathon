@@ -98,10 +98,20 @@ def progress(stage, event, fields):
         reason = {
             "workspace_offline": "Waiting for the workspace camera",
             "wrist_offline": "Waiting for the wrist camera",
+            "camera_throttled": "RUA Cloud rate limit. Waiting before retrying the camera read.",
             "inventory_unavailable": "Waiting for camera inventory",
             "workspace_stale": "Waiting for a new workspace frame",
         }.get(fields["reason"], "Waiting for cloud video")
         print(prefix, " RUA Cloud ", reason, flush=True)
+    elif event == "camera_receipt":
+        counts = ", ".join(
+            f"{name} {count}" for name, count in fields["distinct_images"].items()
+        )
+        print(
+            prefix,
+            f" Preview only · {fields['round_trip_ms']} ms round trip · distinct images {counts}",
+            flush=True,
+        )
     elif event == "camera_ready":
         print(prefix, " RUA Cloud · fresh workspace video ready.", flush=True)
     elif event in ("initial_feedback", "feedback"):
@@ -220,7 +230,13 @@ def verified_return(result, *, grasp_only):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--preflight",
+        action="store_true",
+        help="Check RUA Cloud without acquiring control or calling Astra.",
+    )
+    mode.add_argument(
         "--supervised",
         action="store_true",
         help=(
@@ -232,7 +248,7 @@ def main(argv=None):
         "--driver", choices=("astra", "astra-grasp"), default="astra-grasp"
     )
     args = parser.parse_args(argv)
-    if not sys.stdin.isatty():
+    if not args.preflight and not sys.stdin.isatty():
         raise SystemExit(
             "Start this application from the bench in an interactive terminal."
         )
@@ -248,10 +264,11 @@ def main(argv=None):
         return run_station(
             grasp_only=args.driver == "astra-grasp",
             confirmed_at_launch=args.supervised,
+            preflight=args.preflight,
         )
 
 
-def run_station(*, grasp_only=True, confirmed_at_launch=False):
+def run_station(*, grasp_only=True, confirmed_at_launch=False, preflight=False):
     config = json.loads(CONFIG.read_text())
     station_dir = RUNS / config["station"]
     station = Station.load(station_dir / "station.json")
@@ -265,6 +282,41 @@ def run_station(*, grasp_only=True, confirmed_at_launch=False):
     helper = ROOT / ".local/placement-cloud-preview"
     if not shutil.which("rua"):
         raise SystemExit("The RUA CLI is missing.")
+    if preflight:
+        output = RUNS / (
+            "preflight-" + datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid4().hex[:6]
+        )
+        print(
+            "Checking RUA Cloud without a control session, motion or Astra.", flush=True
+        )
+        result = asyncio.run(
+            bench(
+                station,
+                output,
+                robot=config["robot"],
+                selector=config.get("workspace_camera"),
+                helper=None,
+                cloud_cameras=True,
+                execute=False,
+                use_cli=True,
+                maps=maps,
+                rehearsal=RUNS / config["rehearsal"],
+                upright_reference=RUNS / config["upright_reference"],
+                progress=progress,
+            )
+        )
+        print("Arm state", result.get("last_observed_mode") or "unconfirmed")
+        print("Evidence", output / "result.json")
+        if result.get("cancelled"):
+            return 130
+        if result.get("issue") or not result["preflight_passed"]:
+            print("Preflight stopped.", result.get("issue") or "No verified start.")
+            return 1
+        if result["requires_rehearsal"]:
+            print("The current pose requires a matching rehearsal.")
+            return 1
+        print("Read-only checks passed. Motion remains locked.")
+        return 0
     if (
         os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
         != "https://api.openai.com/v1"

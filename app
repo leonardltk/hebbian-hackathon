@@ -5,6 +5,7 @@ usage() {
     cat <<'EOF'
 Pick and Drop  |  Supervised physical arm
 
+  ./app preflight            Read RUA Cloud arm and cameras without control.
   ./app start                Review the camera view before starting.
   ./app start --supervised   Confirm bench checks at launch. No prompts.
   ./app start --check        Check local files and dependencies offline.
@@ -22,6 +23,7 @@ EOF
 
 case ${1-} in
     ''|-h|--help) usage; exit 0 ;;
+    preflight) [ "$#" -eq 1 ] || { usage >&2; exit 2; }; set -- --preflight ;;
     start) shift ;;
     *) echo "Unknown command '$1'." >&2; usage >&2; exit 2 ;;
 esac
