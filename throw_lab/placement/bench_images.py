@@ -152,8 +152,16 @@ def workspace_pill(rgb, plate):
         return None
     patch = rgb[y - radius : y + radius + 1, x - radius : x + radius + 1]
     r, g, b = patch.astype(np.int16).transpose(2, 0, 1)
-    # Work-area JPEGs differ in color and scale from the wrist camera.
-    brown = (r > g + 18) & (r > b + 3) & (r < 155) & (g < 110) & (b < 132)
+    # In cloud JPEGs the shaded plate rim also has more red than blue.
+    # Its stronger blue-green contrast separates it from the brown capsule.
+    brown = (
+        (r > g + 18)
+        & (r > b + 3)
+        & (r < 155)
+        & (g < 110)
+        & (b < 132)
+        & (2 * (b - g) <= 3 * (r - b))
+    )
     v, u = np.nonzero(brown)
     inside = (u - radius) ** 2 + (v - radius) ** 2 <= radius**2
     points = np.c_[u[inside], v[inside]].astype(float) - radius
@@ -171,7 +179,7 @@ def workspace_pill(rgb, plate):
         or not 0.55 <= length <= 1.08
         or not 1.45 <= length / width <= 3.2
         or np.linalg.norm(center) > 0.82 * radius
-        or np.linalg.norm(component, axis=1).max() >= radius
+        or np.linalg.norm(component, axis=1).max() >= 0.95 * radius
     ):
         return None
     return tuple(map(float, center + (x, y)))

@@ -123,6 +123,7 @@ class AutonomousChecks(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(workspace_pill(image([]), plate))
         self.assertIsNone(workspace_pill(image([(140, 100), (140, 180)]), plate))
         self.assertIsNone(workspace_pill(image([(230, 140)]), plate))
+        self.assertIsNone(workspace_pill(image([(199, 140)]), plate))
         self.assertIsNone(
             workspace_pill(image([(140, 140)]), replace(plate, visible_area_px=5000))
         )
@@ -132,6 +133,19 @@ class AutonomousChecks(unittest.IsolatedAsyncioTestCase):
             ),
             2,
         )
+
+    def test_cloud_plate_shadow_does_not_merge_with_the_capsule(self):
+        plate = Support((140.0, 140.0), (200.0, 200.0), 30000)
+        y, x = np.mgrid[:280, :280]
+        rgb = np.full((280, 280, 3), [175, 119, 170], dtype=np.uint8)
+        # A dark purple lip and the capsule shadow both pass the original red test.
+        rgb[((x - 140) ** 2 + (y - 140) ** 2 > 85**2) & (y > 200)] = [140, 84, 122]
+        rgb[((x - 130) / 30) ** 2 + ((y - 125) / 45) ** 2 <= 1] = [127, 65, 111]
+        self.assertIsNone(workspace_pill(rgb, plate))
+        rgb[((x - 140) / 19) ** 2 + ((y - 125) / 38) ** 2 <= 1] = [105, 62, 76]
+        np.testing.assert_allclose(workspace_pill(rgb, plate), (140, 125), atol=1)
+        rgb[((x - 190) / 19) ** 2 + ((y - 125) / 38) ** 2 <= 1] = [105, 62, 76]
+        self.assertIsNone(workspace_pill(rgb, plate))
 
     async def test_missing_or_moving_workspace_object_blocks_handoff(self):
         app = BenchPlacement.__new__(BenchPlacement)
