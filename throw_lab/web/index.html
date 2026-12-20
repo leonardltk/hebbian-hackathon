@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Throw Again · SO-101</title>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="/style.css" />
+    <script type="importmap">
+      { "imports": { "three": "/three.module.js" } }
+    </script>
+  </head>
+  <body>
+    <header>
+      <svg class="mark" viewBox="0 0 38 36" aria-hidden="true">
+        <path
+          d="M3 26Q12 -7 30 17"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="3.5"
+          stroke-linecap="round"
+        />
+        <path d="M20 21h16l-2 11H22Z" fill="#007469" />
+        <circle
+          cx="29"
+          cy="15"
+          r="5"
+          fill="#ec4d21"
+          stroke="#fbfaf8"
+          stroke-width="2"
+        />
+      </svg>
+      <h1>Throw Again</h1>
+      <span class="model">SO-101</span>
+      <span class="offline"
+        ><svg viewBox="0 0 24 24">
+          <path d="M12 2 3 7v10l9 5 9-5V7zM3 7l9 5 9-5m-9 5v10" /></svg
+        >Simulation only</span
+      >
+      <button id="reset">
+        <svg viewBox="0 0 24 24"><path d="M4 11a8 8 0 1 1 2 7M4 4v7h7" /></svg
+        >Reset
+      </button>
+    </header>
+    <main>
+      <section id="viewer" aria-label="Throw playback">
+        <div id="stage">
+          <canvas
+            id="world"
+            aria-label="SO-101 in MuJoCo. Drag the cup to move it or use the position buttons."
+          ></canvas>
+          <div id="live">
+            <strong id="number">Throw 1 of 10</strong
+            ><span id="phase">Loading</span>
+          </div>
+          <div class="views">
+            <button id="angle" aria-pressed="true" title="Reset to 3D view">
+              3D
+            </button>
+            <button id="top" aria-pressed="false">Overhead</button>
+          </div>
+          <div id="hint">
+            <svg viewBox="0 0 24 24">
+              <path
+                d="M12 2v20M2 12h20M8 6l4-4 4 4M8 18l4 4 4-4M6 8l-4 4 4 4M18 8l4 4-4 4"
+              /></svg
+            >Drag the cup to start a new round
+          </div>
+          <div id="loading" role="status">Loading the SO-101…</div>
+        </div>
+        <div id="transport">
+          <button id="play" aria-label="Play" disabled>
+            <svg viewBox="0 0 24 24">
+              <path id="playIcon" d="M6 3v18l15-9Z" />
+            </svg>
+          </button>
+          <button id="prev" aria-label="Previous throw" title="Previous throw">
+            <svg viewBox="0 0 24 24"><path d="M5 5v14M19 5 9 12l10 7Z" /></svg>
+          </button>
+          <button id="next" aria-label="Next throw" title="Next throw">
+            <svg viewBox="0 0 24 24"><path d="M19 5v14M5 5l10 7-10 7Z" /></svg>
+          </button>
+          <input
+            aria-label="Scrub through the current throw"
+            type="range"
+            min="0"
+            max="1000"
+            value="0"
+            id="scrub"
+          />
+          <output id="time">0.00 s</output>
+          <select id="rate" aria-label="Playback speed">
+            <option value=".25">0.25×</option>
+            <option value=".5">0.5×</option>
+            <option value="1" selected>1×</option>
+            <option value="2">2×</option>
+          </select>
+        </div>
+      </section>
+      <aside>
+        <section class="target">
+          <div class="line">
+            <h2>Cup position</h2>
+            <span class="units" id="offset"></span>
+          </div>
+          <div class="options" id="positions">
+            <button data-x="360" data-y="-40">Practice</button>
+            <button data-x="325" data-y="170">Across</button>
+            <button data-x="270" data-y="230" aria-pressed="true">Far</button>
+          </div>
+          <p id="coordinates"></p>
+        </section>
+        <section>
+          <div class="line">
+            <h2>Hits</h2>
+            <span class="score"><b id="hits">0</b> / 10</span>
+          </div>
+          <nav id="attempts" aria-label="Play a throw"></nav>
+          <p id="insight" aria-live="polite">Watching the first throw.</p>
+        </section>
+        <section>
+          <div class="line">
+            <h2>Adjust</h2>
+            <select id="mode" aria-label="Settings to adjust">
+              <option value="learn">Speed &amp; timing</option>
+              <option value="speed">Speed only</option>
+              <option value="timing">Timing only</option>
+              <option value="fixed">Neither (fixed)</option>
+            </select>
+          </div>
+          <dl>
+            <div>
+              <dt>Swing speed</dt>
+              <dd id="speed">—</dd>
+            </div>
+            <div>
+              <dt>Open command</dt>
+              <dd id="opening">—</dd>
+            </div>
+            <div>
+              <dt>Leaves fingers</dt>
+              <dd id="release">—</dd>
+            </div>
+            <div>
+              <dt>Offset at rim</dt>
+              <dd id="miss">—</dd>
+            </div>
+          </dl>
+          <button class="run" id="run">
+            <svg viewBox="0 0 24 24">
+              <path d="M20 11a8 8 0 1 0-2 7m2-14v7h-7" /></svg
+            >Replay 10 throws
+          </button>
+        </section>
+        <details>
+          <summary>How it learns</summary>
+          <p id="practice"></p>
+          <p>
+            After each throw, the learner uses the capsule’s position just above
+            the rim to estimate how speed and timing affect the next throw. A
+            hit requires 150 ms at rest inside the cup.
+          </p>
+          <p>
+            Each attempt starts with a fresh capsule between the jaws. The
+            simulated cup is 90 mm across inside and 80 mm high. The 3 g capsule
+            is 26 mm long. These dimensions are estimates.
+          </p>
+          <p>MuJoCo 4.1.0 · RUA SO-101 · 1 ms steps</p>
+        </details>
+      </aside>
+    </main>
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

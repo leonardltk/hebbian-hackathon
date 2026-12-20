@@ -6,3 +6,9 @@ dependencies = ["hebbian-rua[openai]==0.3.0", "python-dotenv>=1.2.4"]
 
 [tool.uv]
 package = false
+
+[dependency-groups]
+sim = [
+    "mujoco==4.1.0",
+    "numpy>=2",
+]

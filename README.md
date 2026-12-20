@@ -29,3 +29,64 @@ Add `--camera sim_overview` or `--camera sim_wrist` to send that simulated view.
 ## Develop
 
 Run `uv run --locked python -m unittest -v` for offline tests. Use `uv add` for dependencies and commit the updated lockfile. Keep event-specific work in this repository. Choose one operator at a time and coordinate before switching the server or robot.
+
+## Throw Again in MuJoCo
+
+Move a simulated cup and watch the SO-101 adjust its swing speed and jaw timing over ten throws.
+The local app uses the RUA SDK's `SimStep` messages, the pinned arm meshes and servo model, and Three.js.
+It never connects to a robot, camera, or RUA server.
+
+### Start the simulator
+
+Use a sibling `../rua` checkout at `e355e7e63ba29861c4d5cf6b7386dd0fd6083b11`, Python 3.14, uv, and npm.
+The arm model comes from RUA's [SO-101 asset pin](../rua/robots/so101/assets.toml).
+The app checks the XML and mesh digests before loading the model.
+
+1. From the hackathon repository, install the simulation dependencies and cache the pinned model.
+
+   ```sh
+   uv sync --locked --group sim
+   npm ci --prefix throw_lab/web
+   mkdir -p .local
+   revision=cebc667f5c8df182d08f248ce0760b8e4e2e71a0
+   root=https://raw.githubusercontent.com/Hebbian-Robotics/so101
+   file=robot-soft-gripper-camera.xml
+   curl -fsSL "$root/$revision/setup/assets/robot/so101/$file" -o ".local/$file"
+   ```
+
+2. Run `.venv/bin/python -m throw_lab --open` in a terminal.
+   On macOS you can also open **Throw Again.command**.
+   Keep the terminal open during playback.
+   Press Control+C to stop the server.
+
+3. Drag the cup or select **Practice**, **Across**, or **Far**.
+   Each round starts from the same ten practice throws.
+   Use **Adjust** to compare both controls, one control, or fixed settings with matching disturbances.
+   Select a throw number and scrub the timeline to inspect the release.
+
+### Reproduce the experiment
+
+```sh
+.venv/bin/python -m unittest -v
+.venv/bin/python -m throw_lab.benchmark --target B --csv artifacts/throws.csv
+.venv/bin/python -m throw_lab.benchmark --target C --csv artifacts/far.csv
+```
+
+The benchmark runs 20 seeds per position.
+Each seed includes ten practice throws followed by four paired rounds of ten.
+The cup moves from (360, -40) mm to (325, 170) mm for B or (270, 230) mm for C.
+The browser uses seed 0 for practice and seed 100 for each comparison.
+The simulator varies the swing command by up to 2% and jaw delay by up to 8 ms.
+Use `--step 0.0005` to halve the default 1 ms physics step.
+
+The capsule starts between the jaws on each attempt.
+The simulation uses rigid finger meshes, contact friction, a 3 g capsule (26 × 16 mm) and a stationary cup (90 mm inside diameter, 80 mm high).
+These are modeling assumptions.
+MuJoCo computes separation, flight and collisions.
+The learner estimates how each control changes the capsule's horizontal position when its center descends to 13 mm above the rim.
+It fits a local linear model to previous observations and limits each correction.
+A hit requires bottom contact, containment within 1 mm tolerance and speed under 25 mm/s for the final 150 ms.
+
+The learner reads simulated positions directly.
+The test excludes camera estimation, pickup, controller motion planning, flexible finger deformation and physical calibration.
+The settings are for this simulation only.
