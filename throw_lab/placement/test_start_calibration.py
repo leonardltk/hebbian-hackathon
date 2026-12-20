@@ -32,6 +32,7 @@ class StartCalibrationTests(unittest.IsolatedAsyncioTestCase):
         )
         self.session.ctrl = Bag()
         self.session.previous_return = None
+        self.session.startup_home = None
         self.session.unknown_command = None
         self.session.watch_plate = True
         self.session.watch = AsyncMock()

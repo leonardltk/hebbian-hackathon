@@ -18,12 +18,16 @@ from .sensors import Frame
 SETTLE_SECONDS = 3.1
 
 
+class SceneChanged(Unobserved):
+    """A new stationary series is required before reviewing a start."""
+
+
 def check_scene(image, reference):
     delta = np.abs(image.astype(np.int16) - reference).mean(axis=2)
     h, w = delta.shape
     cells = delta.reshape(h // 16, 16, w // 16, 16).mean(axis=(1, 3))
     if delta.mean() > 5 or cells.max() > 22:
-        raise Unobserved("Camera view changed while the arm was stationary")
+        raise SceneChanged("Camera view changed while the arm was stationary")
 
 
 class SettledCloud(CloudCamera):
@@ -61,12 +65,24 @@ class SettledCloud(CloudCamera):
 
     async def _read(self):
         self.seen = set()
+        timeouts = 0
         try:
             while True:
                 start = time.monotonic_ns()
-                frame = await asyncio.wait_for(
-                    self.client.camera_jpeg(self.name, maximum_bytes=16_000_000), 0.8
-                )
+                try:
+                    frame = await asyncio.wait_for(
+                        self.client.camera_jpeg(self.name, maximum_bytes=16_000_000),
+                        0.8,
+                    )
+                except TimeoutError:
+                    timeouts += 1
+                    if self.recording is not None or timeouts >= 3:
+                        raise Unobserved("Overhead camera timed out") from None
+                    self.log.event(
+                        "setup", "camera_wait", reason="discarded_overhead_timeout"
+                    )
+                    continue
+                timeouts = 0
                 received = time.monotonic_ns()
                 if (
                     frame.captured_at_unix_ns is not None
@@ -110,6 +126,15 @@ class SettledCloud(CloudCamera):
                 await self.changed.wait()
 
     async def snapshot(self, stage):
+        for attempt in range(3):
+            try:
+                return await self._snapshot(stage)
+            except SceneChanged:
+                if stage != "preflight" or attempt == 2:
+                    raise
+                self.log.event(stage, "camera_wait", reason="workspace_changed")
+
+    async def _snapshot(self, stage):
         await asyncio.sleep(SETTLE_SECONDS)
         for i in range(3):
             index, _, received, jpeg = await self.fresh()

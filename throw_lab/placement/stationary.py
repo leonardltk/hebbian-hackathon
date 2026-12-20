@@ -58,7 +58,9 @@ def run_bench(args):
         print("Cloud capture times are unknown. This mode assumes short video delays.")
         print("The app cannot verify landing time. There is no automatic repeat.")
     if args.start:
-        print("One physical cycle. Images go to Astra. Stay at the local stop.")
+        print(
+            "One physical cycle. Both views go to Astra before START. Stay at the local stop."
+        )
         print(
             "Check both views, exclusive control, empty jaws, clear paths and support at power-off."
         )

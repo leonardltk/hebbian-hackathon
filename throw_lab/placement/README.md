@@ -66,7 +66,16 @@ Both cameras remain required for placement jobs.
 Use the cloud preview helper built above.
 Run `./stationary --cloud --start` for one guided attempt.
 Check the actual bench and camera view before typing `START`.
-The app can send images to Astra and move the arm after startup confirmation.
+For a live stationary cloud start, the app sends the overhead and wrist views to Astra before the `START` prompt.
+Astra locates the pill, plate, cup rim and gripper in each image where visible.
+The app matches the reported positions to the measured image features and checks them again before enabling.
+A separate request checks the grasp later.
+If a cable overlaps the rim in the image, check its physical clearance at the bench.
+The app stops if Astra reports an obstruction.
+For a cup nearer to or farther from the fixed camera, two consistent rim fits can establish a new apparent size for this run.
+The overhead estimate guides an empty wrist search.
+The wrist must independently register the cup before pickup.
+The app can move the arm after startup confirmation.
 It does not prompt after each move or start another cycle automatically.
 With an untimed wrist camera, the app cannot measure landing stability and leaves the result unverified.
 Check the cup and the reported arm state before another attempt.

@@ -31,13 +31,50 @@ from .bench_vision import (
 from .decisions import Outcome, SimpleDecisions
 from .loop import DecisionLoop
 from .servo import CupMove, Fix, bench_seed, image_shift, pickup_view, pill_shift
-from .station import Mark, Registrations, Station, translate
+from .station import Mark, Registrations, Rim, Station, translate
 from .task_tools import TaskTools, silhouette
 from .wrist_rim import detect_wrist_rim
 
 
 def wrist(frame):
     return frame.images["wrist"]
+
+
+def survey_rim(reference, observed):
+    """Check perspective consistency for a displaced cup before empty wrist survey."""
+    if (
+        not observed.usable
+        or observed.visible_fraction < 0.8
+        or observed.confidence < 0.85
+        or observed.residual_px is None
+        or observed.residual_px > 2
+    ):
+        return None
+    # For a horizontal circle in a tilted camera, the apparent width scales
+    # approximately with 1/depth and the foreshortened axis with 1/depth².
+    # Only use this as a search hypothesis. Wrist registration is mandatory.
+    width, height = observed.axes_px
+    ratio = width / reference.axes_px[0]
+    theta = math.radians(reference.angle_deg)
+    dx, dy = np.subtract(observed.center_px, reference.center_px)
+    toward_camera = dy * math.cos(theta) - dx * math.sin(theta)
+    if (
+        not 0.75 <= ratio <= 1.30
+        or (ratio - 1) * toward_camera <= 0
+        or abs(toward_camera) < reference.axes_px[1] / 2
+        or abs(height / (reference.axes_px[1] * ratio**2) - 1) > 0.12
+        or abs(math.remainder(observed.angle_deg - reference.angle_deg, 180)) > 10
+    ):
+        return None
+    h, w = observed.image_shape
+    x, y = observed.center_px
+    if min(x, y, w - x, h - y) <= width / 2:
+        return None
+    return Rim(
+        center_px=observed.center_px,
+        axes_px=observed.axes_px,
+        angle_deg=observed.angle_deg,
+    )
 
 
 def stable_centers(before, after):
@@ -152,6 +189,8 @@ class BenchPlacement(DecisionLoop):
         self.reset_moved = False
         self.maps = maps or Registrations(station_key=station.key)
         self.maps.validate_for(station)
+        self.scene_location = None
+        self.view_rim = station.rim
         self.target = CupObservation(
             "localized",
             station.rim.center_px,
@@ -253,6 +292,10 @@ class BenchPlacement(DecisionLoop):
                 )
                 return False
             earlier, latest = self.support_views[-2:]
+            if getattr(self, "scene_location", None) is not None:
+                from .scene_location import corroborate
+
+                corroborate(self.scene_location, current, latest, self.start_pills)
             self.require(
                 "Stationary cup and complete support before handoff",
                 not self.moved(previous, first)
@@ -463,6 +506,7 @@ class BenchPlacement(DecisionLoop):
         return True
 
     async def fixed(self, stage, *, check_support=False):
+        candidate = None
         for sample in range(3 if self.camera.survey else 1):
             image = await self.camera.snapshot(stage)
             with self.log.timed(stage, "verification"):
@@ -474,12 +518,34 @@ class BenchPlacement(DecisionLoop):
                 )
                 observed = detect_cup(image, self.target)
                 self.log.event(stage, "rim", sample=sample, **asdict(observed))
-                if observed.usable and self.station.rim.same_scale(observed):
+                if observed.usable and self.view_rim.same_scale(observed):
                     break
+                if (
+                    stage == "preflight"
+                    and self.camera.survey
+                    and self.maps.survey_m_per_px is not None
+                    and not self.maps.bench_at_rim
+                ):
+                    fresh = survey_rim(self.station.rim, observed)
+                    if (
+                        fresh
+                        and candidate
+                        and candidate.same_scale(fresh)
+                        and math.dist(candidate.center_px, fresh.center_px) <= 4
+                    ):
+                        self.view_rim = fresh
+                        self.log.event(
+                            stage,
+                            "perspective_rim",
+                            center_px=fresh.center_px,
+                            axes_px=fresh.axes_px,
+                        )
+                        break
+                    candidate = fresh
         with self.log.timed(stage, "verification"):
             self.require(
                 "Selected burgundy rim is visible",
-                observed.usable and self.station.rim.same_scale(observed),
+                observed.usable and self.view_rim.same_scale(observed),
             )
             if (
                 check_support
@@ -520,6 +586,52 @@ class BenchPlacement(DecisionLoop):
                 if self.workspace is None:
                     raise Unobserved("Missing approved workspace reference")
                 exposure = self.camera.last_exposure
+                if getattr(self.camera, "settled_wrist", False) is True:
+                    from .scene_location import corroborate, locate
+
+                    plate = support(image)
+                    pills = workspace_pills(image, plate)
+                    if not pills:
+                        raise Unobserved(
+                            "No isolated capsule on the plate for the two-camera check"
+                        )
+                    print(
+                        "Astra is locating the plate, pill, cup and jaws in both views.",
+                        flush=True,
+                    )
+                    with self.log.timed(stage, "inference"):
+                        scene, model, reply = await locate(
+                            self.tools.driver, image, wrist(self.ctrl.frame)
+                        )
+                    self.log.models.append(model)
+                    self.log.event(
+                        stage,
+                        "scene_location",
+                        actual_model=model,
+                        response_id=reply,
+                        positions=scene.model_dump(),
+                        overhead=exposure["file"],
+                        wrist_stamp_ns=self.ctrl.frame.stamp_ns,
+                    )
+                    relative = corroborate(scene, observed, plate, pills)
+                    self.log.event(stage, "relative_positions", **relative)
+                    self.scene_location = scene
+                    print(
+                        "Astra overhead offsets from plate center in pixels (right, down)",
+                        flush=True,
+                    )
+                    print(
+                        "Cup",
+                        relative["cup_from_plate_px"],
+                        "Pill",
+                        relative["pill_from_plate_px"],
+                        flush=True,
+                    )
+                    if scene.arm_path == "uncertain":
+                        print(
+                            "Astra cannot verify clearance. Check the actual cable and full path before START.",
+                            flush=True,
+                        )
                 await self.workspace.authorize(
                     image,
                     (self.station.key, exposure.get("camera")),
