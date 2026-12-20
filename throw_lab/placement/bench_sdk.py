@@ -208,6 +208,30 @@ class BenchSession:
         self.note_state(state)
         return state, frame
 
+    async def calibrate_hold(self, state):
+        """Rehearse the measured hold without taking the physical session."""
+        from .rehearsal import rehearse_reset
+
+        start = Start.measured(self.station, state)
+        self.log.event(
+            "preflight", "reset_rehearsal", observed=start.model_dump(mode="json")
+        )
+        if not await rehearse_reset(
+            self.station, start, self.app.upright, self.log.path / "reset-rehearsal"
+        ):
+            raise Unobserved("The upright reset failed its simulated rehearsal")
+        await self.watch.check_idle()
+        current, _ = await self.view(
+            "reset_recheck", int(state.sampled_unix_nano.root), disabled=False
+        )
+        if not start.matches(self.station, current) or not SimpleDecisions.jaw_opened(
+            self.station.rest_opening, current.gripper_opening
+        ):
+            raise Unobserved("The measured hold changed during the reset rehearsal")
+        self.needs_rehearsal = False
+        self.log.event("preflight", "reset_rehearsed", command_id=start.command_id)
+        return current
+
     async def preflight(self):
         await self.watch.check_idle()
         initial, _ = await self.watch.read("preflight", mode=None, point="initial")
@@ -288,6 +312,8 @@ class BenchSession:
                 center_px=patch.center_px,
                 partial=not patch.on_table(patch.center_px),
             )
+        if self.needs_rehearsal and reset and not disabled:
+            state = await self.calibrate_hold(state)
         save(
             self.log.path / "start.json",
             Start.measured(self.station, state).model_dump(),

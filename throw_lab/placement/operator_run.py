@@ -112,6 +112,16 @@ def progress(stage, event, fields):
             f" Preview only · {fields['round_trip_ms']} ms round trip · distinct images {counts}",
             flush=True,
         )
+    elif event == "reset_rehearsal":
+        print(
+            prefix,
+            " Checking the route from the current hold to upright in MuJoCo.",
+            flush=True,
+        )
+    elif event == "reset_rehearsed":
+        print(
+            prefix, " Simulated reset passed. RUA confirmed the same hold.", flush=True
+        )
     elif event == "camera_ready":
         print(prefix, " RUA Cloud · fresh workspace video ready.", flush=True)
     elif event in ("initial_feedback", "feedback"):

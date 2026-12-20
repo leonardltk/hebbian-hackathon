@@ -15,9 +15,11 @@ from .decisions import SimpleDecisions
 from .journal import save
 from .motion import Goals, Mount
 from .render import RenderRig, fixture
+from .reset import Upright
 from .sensors import TaskGeometry
 from .servo import CupMove, pickup_view
 from .simulation import MOUNT, Supported, Trial
+from .station import Start, Station
 
 
 def actions(proposals, station, seed=None, plate_seed=None):
@@ -198,3 +200,110 @@ async def rehearse(
         measured_tools_m=measured,
         scope="Real local RUA motion planner, empty simulated fingers, standard simulated jaw endpoints. No grip or landing test.",
     )
+
+
+async def rehearse_reset(
+    station: Station, start: Start, upright: Upright, output: Path
+) -> bool:
+    """Verify one direct reset in the private empty-arm simulator.
+
+    The jaw must retain its measured opening. This checks the local controller
+    and simulated joints, not physical clearance, support, or camera evidence.
+    The simulator never parks or disables the arm after the move.
+    """
+    if start.station_key != station.key:
+        raise ValueError("Start belongs to a different station")
+    if upright.arm != station.identity.arm:
+        raise ValueError("Upright reference belongs to a different arm")
+    action = upright.action()
+    log = Trial(output, "empty_arm")
+    stage = "setup"
+    issue = None
+    rig = None
+    matched_samples = 0
+    completed = False
+    save(
+        output / "plan.json",
+        {
+            "type": "empty_arm_reset",
+            "station_key": station.key,
+            "observed_start": start.model_dump(mode="json"),
+            "jaw_calibration": "Simulator endpoints with the same normalized requests",
+            "actions": [{"stage": "reset", "action": action.model_dump(mode="json")}],
+        },
+    )
+    try:
+        geo = TaskGeometry()
+        plant = Supported(fixture(geo, (0.65, 0.4)), log)
+        plant.initial_joints = (*start.q, 1.5 * start.jaw)
+        plant.model.opt.gravity[:] = 0
+        mount = Mount(
+            MOUNT.endpoints,
+            1.5 * station.open.opening,
+            1.5 * station.close.opening,
+            1.5 * station.release.opening,
+            station.locate.q,
+        )
+        rig = RenderRig(plant, geo)
+        async with simulator(plant, output / "controller") as client:
+            plant.reset_prop((0.7, -0.4), plant.variation)
+            ctrl = Controller(client, "arm", rig, mount, log)
+            stage = "start"
+            await ctrl.observe(stage)
+            if not (
+                SimpleDecisions.pose(start.q, ctrl.feedback.measured_joints)
+                and SimpleDecisions.jaw_opened(start.jaw, ctrl.feedback.gripper_opening)
+            ):
+                raise ValueError("The simulated plant did not match the measured start")
+            with plant.lock:
+                log.active = True
+            try:
+                stage = "reset"
+                await ctrl.act(stage, action)
+                if ctrl.reconcile:
+                    await ctrl.observe("reset_reobserved")
+                    ctrl.reconcile = False
+                final = await ctrl.state()
+                completed = bool(
+                    SimpleDecisions.pose(upright.joints_rad, final.measured_joints)
+                    and SimpleDecisions.jaw_opened(start.jaw, final.gripper_opening)
+                )
+                log.event(
+                    stage,
+                    "reset_feedback",
+                    matched=completed,
+                    joints_rad=final.measured_joints,
+                    jaw_normalized=final.gripper_opening,
+                )
+                if not completed:
+                    raise ValueError("The simulated reset did not match its target")
+            finally:
+                with plant.lock:
+                    log.active = False
+        stage = "audit"
+        checks = log.verify()
+        matched_samples = checks["matched_samples"]
+        completed = bool(
+            completed
+            and matched_samples > 0
+            and log.counts["accepted"] == log.counts["verified"] == 1
+        )
+    except Exception as exc:  # noqa: BLE001 - failed checks never authorize a reset.
+        issue = f"{type(exc).__name__}: {exc}"
+        completed = False
+        log.event(stage, "exception", reason=issue)
+    finally:
+        if rig is not None:
+            rig.close()
+    log.finish(
+        mode="empty_arm_reset_rehearsal",
+        outcome="completed" if completed else "incomplete",
+        physical_commands=0,
+        issue=issue,
+        final_stage=stage,
+        requested_jobs=1,
+        normal_return=None,
+        matched_samples=matched_samples,
+        scope="Private local RUA planner and empty simulated fingers. No physical clearance, support, grip, or camera verification. No automatic park.",
+    )
+    return completed
