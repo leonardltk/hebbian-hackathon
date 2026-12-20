@@ -23,7 +23,7 @@ from .bench_images import (
     calibrated_image,
     registration_score,
     support,
-    workspace_pill,
+    workspace_pills,
 )
 from .bench_io import ExternalCamera, WristRig
 from .cloud_camera import CloudCamera, MissingCaptureTime
@@ -727,8 +727,12 @@ def diagnose_untimed(log, station, observation):
                 issues.append("Fixed workspace landmarks do not match.")
             if not rim.usable or not station.rim.same_scale(rim):
                 issues.append("Cup rim does not match the registered view.")
-            if workspace_pill(image, support(image)) is None:
-                issues.append("Cannot verify one isolated capsule on the plate.")
+            centers = workspace_pills(image, support(image))
+            log.event("setup", "diagnostic_capsules", centers_px=centers)
+            if not centers:
+                issues.append(
+                    "Cannot verify one or two separate capsules on the plate."
+                )
         except Unobserved as exc:
             issues.append(str(exc))
         except (OSError, ValueError) as exc:

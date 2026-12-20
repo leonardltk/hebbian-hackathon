@@ -133,11 +133,13 @@ def support(rgb):
     )
 
 
-def workspace_pill(rgb, plate):
-    """Check this station's brown capsule on the purple plate before a survey.
+def workspace_pills(rgb, plate):
+    """Return one or two separate intact capsule centers in calibrated pixels.
 
-    A fixed-camera presence check cannot authorize a grasp. The later wrist
-    observation and independent Astra decision still have to agree.
+    This presence check permits a stationary cable away from a capsule.
+    It does not establish workspace clearance or authorize a grasp.
+    The wrist observation and independent decision must still agree.
+    Touching silhouettes are ambiguous, even when shadows could explain them.
     """
     x, y = map(round, plate.center_px)
     radius = round(min(plate.size_px) / 2)
@@ -149,7 +151,7 @@ def workspace_pill(rgb, plate):
         or x + radius >= rgb.shape[1]
         or y + radius >= rgb.shape[0]
     ):
-        return None
+        return ()
     patch = rgb[y - radius : y + radius + 1, x - radius : x + radius + 1]
     r, g, b = patch.astype(np.int16).transpose(2, 0, 1)
     # In cloud JPEGs the shaded plate rim also has more red than blue.
@@ -165,24 +167,74 @@ def workspace_pill(rgb, plate):
     v, u = np.nonzero(brown)
     inside = (u - radius) ** 2 + (v - radius) ** 2 <= radius**2
     points = np.c_[u[inside], v[inside]].astype(float) - radius
-    if not 0.07 * radius**2 <= len(points) <= 0.36 * radius**2:
-        return None
     components = [p for p in groups(points, gap=2) if len(p) >= 0.02 * radius**2]
-    if len(components) != 1:
-        return None
-    component = components[0]
-    center = component.mean(0)
-    _, axes = np.linalg.eigh(np.cov(component.T))
-    width, length = np.ptp(component @ axes, axis=0) / radius
     if (
-        not 0.25 <= width <= 0.53
-        or not 0.55 <= length <= 1.08
-        or not 1.45 <= length / width <= 3.2
-        or np.linalg.norm(center) > 0.82 * radius
-        or np.linalg.norm(component, axis=1).max() >= 0.95 * radius
+        not 1 <= len(components) <= 2
+        or len(points) - sum(map(len, components)) > 0.02 * radius**2
     ):
-        return None
-    return tuple(map(float, center + (x, y)))
+        return ()
+    centers = []
+    for component in components:
+        center = component.mean(0)
+        _, axes = np.linalg.eigh(np.cov(component.T))
+        width, length = np.ptp(component @ axes, axis=0) / radius
+        if (
+            not 0.07 * radius**2 <= len(component) <= 0.36 * radius**2
+            or not 0.25 <= width <= 0.53
+            or not 0.55 <= length <= 1.08
+            or not 1.45 <= length / width <= 3.2
+            or len(component) / (width * length * radius**2) < 0.6
+            or np.linalg.norm(center) > 0.82 * radius
+            or np.linalg.norm(component, axis=1).max() >= 0.95 * radius
+        ):
+            return ()
+        centers.append(tuple(map(float, center + (x, y))))
+
+    # Reject neutral dark cable pixels at the pickup silhouette, including
+    # thin crossings that leave the brown outline approximately intact.
+    # Require a long connected shape so isolated JPEG noise is not a cable.
+    neutral = (
+        (np.abs(r - g) <= 18)
+        & (np.abs(b - g) <= 22)
+        & (np.maximum(np.maximum(r, g), b) < 125)
+    )
+    v, u = np.nonzero(neutral)
+    cables = []
+    for region in groups(np.c_[u, v], gap=1):
+        if np.ptp(region, axis=0).max() >= 0.6 * radius:
+            cables.append(region)
+    clearance = max(3, round(0.07 * radius))
+    # A small dilation supplies an explicit image-space clearance margin.
+    for component in components:
+        occupied = np.zeros(brown.shape, dtype=bool)
+        u, v = (component + radius).astype(int).T
+        occupied[v, u] = True
+        padded = np.pad(occupied, clearance)
+        near = np.zeros_like(occupied)
+        for dv in range(-clearance, clearance + 1):
+            for du in range(-clearance, clearance + 1):
+                if du * du + dv * dv <= clearance**2:
+                    near |= padded[
+                        clearance + dv : clearance + dv + occupied.shape[0],
+                        clearance + du : clearance + du + occupied.shape[1],
+                    ]
+        for cable in cables:
+            u, v = cable.astype(int).T
+            if near[v, u].any():
+                return ()
+        for other in components:
+            if other is component:
+                continue
+            u, v = (other + radius).astype(int).T
+            if near[v, u].any():
+                return ()
+    return tuple(sorted(centers))
+
+
+def workspace_pill(rgb, plate):
+    """Return the first deterministic capsule center, or None."""
+    centers = workspace_pills(rgb, plate)
+    return centers[0] if centers else None
 
 
 class WorkspaceReference:

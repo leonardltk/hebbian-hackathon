@@ -198,7 +198,7 @@ def progress(stage, event, fields):
     elif event == "waiting_for_pill":
         print(
             prefix,
-            " Waiting  for a clear, stable view of one pill on the purple plate.",
+            " Waiting for one or two separate capsules on the purple plate.",
             flush=True,
         )
     elif event in ("session_refused", "http_error"):
@@ -344,7 +344,8 @@ def run_station(*, grasp_only=True, confirmed_at_launch=False, preflight=False):
     print(f"  Robot     {config['label']}  ·  {arm.arm}  ·  {arm.serial}")
     print(f"  Cameras   RUA Cloud  ·  {camera} + {arm.wrist}")
     print(f"  Astra     {BENCH_MODEL}  ·  {review} per attempt")
-    print("\n  Place one brown pill on the purple plate. The cup can contain pills.")
+    print("\n  Place one or two separate brown capsules on the purple plate.")
+    print("  The arm picks one per cycle. Keep cables clear of the finger paths.")
     print("  The app sends camera views to Astra and records each cycle.")
     print("  After a verified drop and return, the next pill starts another cycle.")
     print("  Stay at the local stop. The app can wait indefinitely for feedback.")

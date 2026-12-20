@@ -237,7 +237,7 @@ def _angle_difference(first, second):
 def detect_wrist_pill(
     rgb: np.ndarray,
     *,
-    profile: Literal["grip", "landing"] = "grip",
+    profile: Literal["grip", "survey", "landing"] = "grip",
     roi: Roi | None = None,
 ) -> Detection:
     """Find dark brown capsule silhouettes without a seeded object position.
@@ -251,8 +251,10 @@ def detect_wrist_pill(
     region = _roi_mask((h, w), roi)
     r, g, b = data.transpose(2, 0, 1)
     scale = w / 320
-    if profile == "grip":
-        lengths = (52 * scale, 96 * scale)
+    if profile in ("grip", "survey"):
+        # At survey height a complete shell can measure only 51 px in the
+        # downsampled cloud view. Preserve the stricter in-hand check.
+        lengths = ((50 if profile == "survey" else 52) * scale, 96 * scale)
         # In the bright plate view only a fragment of the shell survives
         # the two darkest thresholds. Require agreement on the full shape.
         thresholds = (26, 30, 34, 38, 40, 46)
@@ -265,7 +267,7 @@ def detect_wrist_pill(
         raise ValueError("Unknown pill profile")
     batches = []
     for threshold in thresholds:
-        if profile == "grip":
+        if profile in ("grip", "survey"):
             mask = (
                 (g < threshold)
                 & (b < threshold + 5)
@@ -399,6 +401,53 @@ def plate_pills(pill: Detection, plate: Detection) -> Detection:
             )
         eligible.append(item)
     return _pill_detection(tuple(eligible), pill.image_shape)
+
+
+def pickup_choices(pill: Detection) -> tuple[ImageCandidate, ...]:
+    """Offer only a complete set of one or two stable on-plate silhouettes."""
+    if not 1 <= len(pill.candidates) <= 2 or any(
+        c.clipped or c.axis_deg is None or c.threshold_votes < 2
+        for c in pill.candidates
+    ):
+        return ()
+    return pill.candidates
+
+
+def clear_pinch(rgb, selected, others):
+    """Reject a neighbor or a dark cable in the two finger paths.
+
+    Estimate the pinch region in image coordinates, aligned to the selected
+    capsule. This is a veto in addition to the independent view and jaw checks.
+    """
+    angle = math.radians(selected.axis_deg)
+    along = np.array([math.cos(angle), math.sin(angle)])
+    across = np.array([-along[1], along[0]])
+    half_length = 0.5 * selected.length_px
+    half_width = max(selected.width_px, 0.5 * selected.length_px)
+    for other in others:
+        if other is selected:
+            continue
+        # Project the other silhouette's bounds onto the pinch axes.
+        x0, y0, x1, y1 = other.bbox
+        corners = np.array([(x0, y0), (x0, y1), (x1, y0), (x1, y1)]) - selected.center
+        if all(
+            np.min(corners @ axis) <= extent and np.max(corners @ axis) >= -extent
+            for axis, extent in ((along, half_length), (across, half_width))
+        ):
+            return False
+    r, g, b = _rgb(rgb).transpose(2, 0, 1)
+    # A black or blue-black wire can cross an otherwise intact brown core.
+    dark = (r < 95) & (g < 95) & (b < 105) & (b >= r - 4) & (b >= g - 5)
+    for points in _parts(dark):
+        if len(points) < half_length or np.ptp(points, axis=0).max() < half_length:
+            continue
+        delta = points - selected.center
+        if np.any(
+            (np.abs(delta @ along) <= half_length)
+            & (np.abs(delta @ across) <= half_width)
+        ):
+            return False
+    return True
 
 
 def detect_purple_plate(rgb: np.ndarray) -> Detection:

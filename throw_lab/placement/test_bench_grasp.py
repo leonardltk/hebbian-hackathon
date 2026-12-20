@@ -11,9 +11,9 @@ import numpy as np
 
 from ..trials.vision import Unobserved
 from .__main__ import parse
-from .bench import BenchPlacement
+from .bench import BenchPlacement, stable_centers
 from .bench_evidence import BENCH_MODEL
-from .bench_images import Support, WorkspaceReference, workspace_pill
+from .bench_images import Support, WorkspaceReference, workspace_pill, workspace_pills
 from .bench_sdk import BenchSession, bench
 from .bench_vision import Detection, ImageCandidate
 from .continuous import wait_for_pill
@@ -22,6 +22,7 @@ from .operator_run import verified_return
 from .react import AstraLoop
 from .station import Mark
 from .task_tools import TaskTools
+from .test_bench_vision import ellipse, image
 from .test_react import SCENE, FakeClient, call, response
 
 
@@ -110,7 +111,7 @@ class AutonomousChecks(unittest.IsolatedAsyncioTestCase):
             client.assert_not_called()
             auth.assert_not_called()
 
-    def test_workspace_requires_one_complete_capsule(self):
+    def test_workspace_requires_one_or_two_complete_capsules(self):
         plate = Support((140.0, 140.0), (200.0, 200.0), 30000)
         y, x = np.mgrid[:280, :280]
 
@@ -121,7 +122,10 @@ class AutonomousChecks(unittest.IsolatedAsyncioTestCase):
             return rgb
 
         self.assertIsNone(workspace_pill(image([]), plate))
-        self.assertIsNone(workspace_pill(image([(140, 100), (140, 180)]), plate))
+        centers = [(140, 100), (140, 180)]
+        np.testing.assert_allclose(
+            workspace_pills(image(centers), plate), centers, atol=1
+        )
         self.assertIsNone(workspace_pill(image([(230, 140)]), plate))
         self.assertIsNone(workspace_pill(image([(199, 140)]), plate))
         self.assertIsNone(
@@ -145,7 +149,7 @@ class AutonomousChecks(unittest.IsolatedAsyncioTestCase):
         rgb[((x - 140) / 19) ** 2 + ((y - 125) / 38) ** 2 <= 1] = [105, 62, 76]
         np.testing.assert_allclose(workspace_pill(rgb, plate), (140, 125), atol=1)
         rgb[((x - 190) / 19) ** 2 + ((y - 125) / 38) ** 2 <= 1] = [105, 62, 76]
-        self.assertIsNone(workspace_pill(rgb, plate))
+        self.assertEqual(len(workspace_pills(rgb, plate)), 2)
 
     async def test_missing_or_moving_workspace_object_blocks_handoff(self):
         app = BenchPlacement.__new__(BenchPlacement)
@@ -162,7 +166,8 @@ class AutonomousChecks(unittest.IsolatedAsyncioTestCase):
             positions = iter([(350.0, 250.0), after])
 
             async def fixed(stage, positions=positions):
-                app.start_pill = next(positions)
+                center = next(positions)
+                app.start_pills = (center,) if center else ()
                 return app.target
 
             app.fixed = fixed
@@ -187,7 +192,8 @@ class AutonomousChecks(unittest.IsolatedAsyncioTestCase):
         positions = iter([None, None, (350, 250), (365, 250), (351, 250), (350, 250)])
 
         async def observe(stage):
-            app.start_pill = next(positions)
+            center = next(positions)
+            app.start_pills = (center,) if center else ()
             return app.target
 
         app.fixed = observe
@@ -259,11 +265,11 @@ class AutonomousChecks(unittest.IsolatedAsyncioTestCase):
             await wait_for_pill(ready, refresh, pause_s=0)
         self.assertEqual(ready.await_count, 1)
 
-    def placement(self, *, shift=0, angle=31.5, task="on_plate", stamp=2):
+    def placement(self, *, shift=0, angle=31.5, task="on_plate", stamp=2, index=0):
         args = json.dumps(
             {
                 "axis_deg": 31.5,
-                "candidate_index": 0,
+                "candidate_index": index,
                 "scene_assessment": SCENE,
                 "secondary_assessment": {
                     "purple_plate": "visible",
@@ -279,7 +285,8 @@ class AutonomousChecks(unittest.IsolatedAsyncioTestCase):
         app.tools = TaskTools(AstraLoop(BENCH_MODEL, client=client), app.log)
         app.tools.grasp_only = True
         app.tools.required_model = BENCH_MODEL
-        image = np.zeros((240, 320, 3), np.uint8)
+        image = np.full((240, 320, 3), 190, np.uint8)
+        app.start_pills = ((350, 250),)
 
         async def acquire(stage, images):
             return {"secondary_camera": image, **images}, {
@@ -306,7 +313,9 @@ class AutonomousChecks(unittest.IsolatedAsyncioTestCase):
         app.ctrl = Bag(
             stage="align_center",
             feedback=Bag(measured_joints=(0.0,) * 5),
-            observe=AsyncMock(return_value=Bag(stamp_ns=stamp)),
+            observe=AsyncMock(
+                return_value=Bag(stamp_ns=stamp, images={"wrist": image})
+            ),
             act=AsyncMock(),
         )
         app.camera = Bag(survey=True)
@@ -351,6 +360,125 @@ class AutonomousChecks(unittest.IsolatedAsyncioTestCase):
             app.station.choose.assert_not_called()
             app.ctrl.act.assert_not_awaited()
             self.assertEqual(len(client.requests), 1)
+
+    def test_all_workspace_centers_must_stay_fixed(self):
+        initial = ((90, 120), (160, 120))
+        self.assertTrue(stable_centers(initial, ((161, 119), (90, 122))))
+        for changed in ((), ((90, 120),), ((90, 120), (166, 120))):
+            self.assertFalse(stable_centers(initial, changed))
+
+    def pair(self, *, index=1, shift=0, missing=False, separation=70):
+        app, frame, client = self.placement(index=index)
+        first, second = app.inspect.side_effect
+        selected = first[0].selected
+        other = replace(
+            selected,
+            center=(152 - separation, 121),
+            bbox=(125 - separation, 108, 179 - separation, 134),
+        )
+        fresh = replace(other, center=(other.center[0] + shift, 121))
+
+        def pair_view(items):
+            return Detection("ambiguous", items, image_shape=(240, 320))
+
+        app.inspect = Mock(
+            side_effect=[
+                (pair_view((other, selected)), first[1]),
+                (
+                    second[0] if missing else pair_view((second[0].selected, fresh)),
+                    second[1],
+                ),
+            ]
+        )
+        app.start_pills = ((320, 250), (390, 250))
+        app.ctrl.goals = Mock()
+        return app, frame, client, selected
+
+    async def test_second_capsule_tracks_across_reordered_review_and_centering(self):
+        app, frame, client, chosen = self.pair()
+        with patch(
+            "throw_lab.placement.bench.pill_shift", return_value=(0.006, 0.002)
+        ) as shift:
+            _, _, offset = await app.locate(frame)
+        self.assertTrue(app.pair_selected)
+        self.assertEqual(len(client.requests), 1)
+        self.assertEqual(app.station.choose.call_args.args[0], Mark.measure(chosen))
+        self.assertEqual(shift.call_args.args[-1], Mark.measure(chosen))
+        self.assertEqual(offset, (0.006, 0.002))
+        self.assertFalse(app.tools.stopped)
+        app.ctrl.act.assert_not_awaited()
+
+    async def test_invalid_or_changed_pair_cannot_proceed(self):
+        for changes in (
+            {"shift": 8},
+            {"missing": True},
+            {"index": 2},
+            {"separation": 38},
+        ):
+            app, frame, _, _ = self.pair(**changes)
+            with self.subTest(changes=changes), self.assertRaises(Unobserved):
+                await app.locate(frame)
+            self.assertTrue(app.tools.stopped)
+            app.station.choose.assert_not_called()
+            app.ctrl.act.assert_not_awaited()
+
+    async def test_different_workspace_and_wrist_counts_stop_before_inference(self):
+        app, frame, client, _ = self.pair()
+        app.start_pills = app.start_pills[:1]
+        with self.assertRaises(Unobserved):
+            await app.locate(frame)
+        self.assertEqual(len(client.requests), 0)
+        app.ctrl.act.assert_not_awaited()
+
+    def test_pair_approach_follows_only_the_expected_capsule(self):
+        app, frame, _, chosen = self.pair()
+        app.pair_selected = True
+        reference = Mark.measure(chosen)
+        for _ in range(2):
+            current, _ = app.aligned(frame, reference)
+            self.assertEqual(current.selected.center, chosen.center)
+        # The selected object has vanished. The neighbor must not replace it.
+        app.inspect = Mock(
+            return_value=(
+                observed(replace(chosen, center=(82, 121), bbox=(55, 108, 109, 134))),
+                observed(
+                    replace(
+                        chosen, center=(150, 120), bbox=(45, 20, 260, 230), width_px=190
+                    )
+                ),
+            )
+        )
+        with self.assertRaises(Unobserved):
+            app.approach_view(frame, reference)
+
+    def test_calibrated_pinch_can_project_past_the_visible_plate_edge(self):
+        app, _, _ = self.placement()
+        app.pair_selected = True
+        app.close_requested = False
+        del app.inspect
+        rgb = ellipse(image(), (154, 135), 178, 132, color=(120, 75, 110))
+        ellipse(rgb, (154, 191), 70, 46)
+        ellipse(rgb, (83, 123), 54, 25)
+        frame = Bag(images={"wrist": rgb}, stamp_ns=4)
+        ref = Mark(center_px=(154, 191), axis_deg=90, length_px=71, width_px=46)
+        current, support = app.aligned(frame, ref, tolerance=7)
+        self.assertGreater(current.selected.bbox[3], support.selected.bbox[3])
+        self.assertEqual(len(current.candidates), 2)
+        # Hiding the target outside the expected location must still stop.
+        with self.assertRaises(Unobserved):
+            app.aligned(
+                frame, ref.model_copy(update={"center_px": (172, 191)}), tolerance=7
+            )
+
+    async def test_cable_appearing_after_review_stops_before_motion(self):
+        app, frame, _, _ = self.pair()
+        after = frame.images["wrist"].copy()
+        after[120:124] = (35, 35, 37)
+        app.ctrl.observe.return_value = Bag(stamp_ns=2, images={"wrist": after})
+        with self.assertRaises(Unobserved):
+            await app.locate(frame)
+        self.assertTrue(app.tools.stopped)
+        app.ctrl.act.assert_not_awaited()
 
     async def test_feedback_gap_cannot_resume_active_one_call_cycle(self):
         session = BenchSession.__new__(BenchSession)

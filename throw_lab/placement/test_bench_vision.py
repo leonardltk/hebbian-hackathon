@@ -5,12 +5,14 @@ import unittest
 import numpy as np
 
 from .bench_vision import (
+    clear_pinch,
     compare_landing,
     compare_retention,
     count_cup_pills,
     detect_cup_interior,
     detect_purple_plate,
     detect_wrist_pill,
+    pickup_choices,
     plate_pills,
     same_cup_view,
 )
@@ -84,6 +86,45 @@ class BenchVisionTests(unittest.TestCase):
         self.assertEqual(pickup.status, "ambiguous")
         self.assertIsNone(pickup.selected)
         self.assertEqual(len(pickup.candidates), 2)
+
+    def test_short_cloud_silhouette_is_a_survey_candidate_only(self):
+        rgb = ellipse(image(), (152, 120), 150, 150, color=(120, 75, 110))
+        ellipse(rgb, (152, 120), 50, 27)
+        plate = detect_purple_plate(rgb)
+        self.assertIsNone(detect_wrist_pill(rgb).selected)
+        result = plate_pills(detect_wrist_pill(rgb, profile="survey"), plate)
+        self.assertEqual(len(pickup_choices(result)), 1)
+        self.assertAlmostEqual(result.selected.length_px, 51, places=1)
+
+    def test_finger_clearance_with_two_capsules_and_a_cable(self):
+        rgb = ellipse(image(), (160, 120), 180, 180, color=(120, 75, 110))
+        ellipse(rgb, (126, 120), 58, 28)
+        ellipse(rgb, (194, 120), 58, 28)
+        rgb[:, 78:81] = [32, 32, 36]
+        choices = pickup_choices(
+            plate_pills(
+                detect_wrist_pill(rgb, profile="survey"), detect_purple_plate(rgb)
+            )
+        )
+        self.assertEqual(len(choices), 2)
+        for candidate in choices:
+            self.assertTrue(clear_pinch(rgb, candidate, choices))
+        rgb[:, 101:105] = [32, 32, 36]
+        self.assertFalse(clear_pinch(rgb, choices[0], choices))
+        self.assertTrue(clear_pinch(rgb, choices[1], choices))
+
+    def test_separate_silhouettes_can_still_obstruct_the_fingers(self):
+        rgb = ellipse(image(), (160, 120), 160, 160, color=(120, 75, 110))
+        ellipse(rgb, (141, 120), 58, 28)
+        ellipse(rgb, (179, 120), 58, 28)
+        choices = pickup_choices(
+            plate_pills(
+                detect_wrist_pill(rgb, profile="survey"), detect_purple_plate(rgb)
+            )
+        )
+        self.assertEqual(len(choices), 2)
+        for candidate in choices:
+            self.assertFalse(clear_pinch(rgb, candidate, choices))
 
     def test_confirmation_requires_fresh_support_at_the_pill(self):
         for x in (100, 162, 235, 20):

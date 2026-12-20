@@ -16,13 +16,15 @@ from .bench_evidence import (
     pill_measurements,
     telemetry,
 )
-from .bench_images import registration_score, support, workspace_pill
+from .bench_images import registration_score, support, workspace_pills
 from .bench_vision import (
+    clear_pinch,
     compare_landing,
     compare_retention,
     count_cup_pills,
     detect_purple_plate,
     detect_wrist_pill,
+    pickup_choices,
     plate_pills,
     same_cup_view,
 )
@@ -36,6 +38,40 @@ from .wrist_rim import detect_wrist_rim
 
 def wrist(frame):
     return frame.images["wrist"]
+
+
+def stable_centers(before, after):
+    """Match every capsule in the two fixed views, independent of list order."""
+    if not before or len(before) != len(after):
+        return False
+    remaining = list(after)
+    for center in before:
+        matches = [p for p in remaining if math.dist(center, p) <= 4]
+        if len(matches) != 1:
+            return False
+        remaining.remove(matches[0])
+    return True
+
+
+def confirm_selection(previous, current, selected):
+    """Match the selected capsule and its neighbor after a stationary review."""
+    if len(previous) != len(current):
+        return None
+    remaining = list(current)
+    confirmed = None
+    for item in previous:
+        mark = Mark.measure(item)
+        matches = [
+            c
+            for c in remaining
+            if mark.matches(Mark.measure(c), tolerance_px=4, angle_deg=7)
+        ]
+        if len(matches) != 1:
+            return None
+        remaining.remove(matches[0])
+        if item is selected:
+            confirmed = matches[0]
+    return confirmed
 
 
 def contents_match(before, after):
@@ -145,6 +181,8 @@ class BenchPlacement(DecisionLoop):
         self.fix = None
         self.plate_anchor = station.plate_px
         self.support_views = []
+        self.start_pills = ()
+        self.pair_selected = False
         self.pickup_delta = (0.0, 0.0)
         self.delivery_pose = station.transfer_center
         self.inspection_pose = station.withdraw_confirm
@@ -196,14 +234,10 @@ class BenchPlacement(DecisionLoop):
         if self.grasp_only:
             previous = self.target
             first = await self.fixed("start_confirmed")
-            initial_pill = self.start_pill
+            initial_pills = self.start_pills
             current = await self.fixed("start_confirmed")
             # Absence and ambiguity only permit another idle observation.
-            visible = (
-                initial_pill is not None
-                and self.start_pill is not None
-                and math.dist(initial_pill, self.start_pill) <= 4
-            )
+            visible = stable_centers(initial_pills, self.start_pills)
             if not visible:
                 if not watch_plate:
                     raise Unobserved("Need a stable capsule on the workspace plate")
@@ -228,7 +262,7 @@ class BenchPlacement(DecisionLoop):
                 partial=False,
             )
             self.log.event(
-                "preflight", "local_start", confirmed=True, pill_px=self.start_pill
+                "preflight", "local_start", confirmed=True, centers_px=self.start_pills
             )
             return True
         choice = await self.tools.choose(
@@ -488,7 +522,7 @@ class BenchPlacement(DecisionLoop):
                     stage, "workspace_reference", camera=exposure.get("camera")
                 )
             elif stage == "start_confirmed":
-                self.start_pill = None
+                self.start_pills = ()
                 try:
                     patch = support(image)
                 except Unobserved as exc:
@@ -497,15 +531,15 @@ class BenchPlacement(DecisionLoop):
                     if self.workspace is not None and self.workspace.unchanged(
                         image, patch
                     ):
-                        self.start_pill = workspace_pill(image, patch)
+                        self.start_pills = workspace_pills(image, patch)
                     else:
                         self.log.event(
                             stage, "workspace_changed", motion_requested=False
                         )
-                    if self.start_pill is not None:
+                    if self.start_pills:
                         # Idle periods can last for many hours. Bound the history.
                         self.support_views[:] = [*self.support_views[-1:], patch]
-                self.log.event(stage, "workspace_pill", center_px=self.start_pill)
+                self.log.event(stage, "workspace_pill", centers_px=self.start_pills)
             elif self.camera.survey and stage in (
                 "initial",
                 "survey_start",
@@ -781,7 +815,8 @@ class BenchPlacement(DecisionLoop):
     def inspect(self, frame, *, held=False):
         with self.log.timed(self.ctrl.stage, "verification"):
             region = self.jaw_roi if held else None
-            pill = detect_wrist_pill(wrist(frame), roi=region)
+            profile = "grip" if held or self.close_requested else "survey"
+            pill = detect_wrist_pill(wrist(frame), roi=region, profile=profile)
             plate = detect_purple_plate(wrist(frame))
         self.log.event(
             self.ctrl.stage,
@@ -855,17 +890,13 @@ class BenchPlacement(DecisionLoop):
         for scan in range(2):
             pill, plate = self.inspect(frame)
             pill = plate_pills(pill, plate)
-            candidates = [
-                c
-                for c in pill.candidates
-                if not c.clipped and c.threshold_votes >= 2 and c.axis_deg is not None
-            ]
+            candidates = pickup_choices(pill)
             if self.grasp_only:
                 # Never turn a refused or stale selection into a return command.
                 self.tools.stopped = True
                 self.require(
-                    "One unambiguous capsule on the physical support",
-                    pill.selected is not None and len(candidates) == 1,
+                    "One or two complete capsules on the physical support",
+                    bool(candidates) and len(candidates) == len(self.start_pills),
                 )
             context = {
                 "axis_view": "wrist",
@@ -912,11 +943,12 @@ class BenchPlacement(DecisionLoop):
                 )
                 selected = candidates[advice.candidate_index]
             self.require(
-                "One visible pill on the purple plate",
+                "Selected capsule is on the purple plate with clear finger paths",
                 selected is not None
                 and plate.selected is not None
                 and math.dist(selected.center, plate.selected.center)
-                < 0.45 * plate.selected.width_px,
+                < 0.45 * plate.selected.width_px
+                and clear_pinch(wrist(frame), selected, candidates),
             )
             observed = Mark.measure(selected)
             if advice:
@@ -930,28 +962,26 @@ class BenchPlacement(DecisionLoop):
                 check = await self.ctrl.observe("confirm_candidate")
                 fresh, current_plate = self.inspect(check)
                 fresh = plate_pills(fresh, current_plate)
+                current = pickup_choices(fresh)
+                confirmed = confirm_selection(candidates, current, selected)
                 self.require(
-                    "Confirmed candidate is still present after inference",
+                    "Selected capsule and surroundings stayed clear and still during review",
                     check.stamp_ns > frame.stamp_ns
                     and current_plate.selected is not None
-                    and fresh.selected is not None
-                    and observed.matches(
-                        Mark.measure(fresh.selected), tolerance_px=4, angle_deg=7
-                    )
-                    and SimpleDecisions.same_axis(
-                        Mark.measure(fresh.selected).axis_deg, advice.axis_deg
-                    ),
+                    and confirmed is not None
+                    and clear_pinch(wrist(check), confirmed, current)
+                    and SimpleDecisions.same_axis(confirmed.axis_deg, advice.axis_deg),
                 )
-                observed = Mark.measure(fresh.selected)
+                observed = Mark.measure(confirmed)
                 if self.grasp_only:
                     self.require(
                         "One independent Astra selection and no contradictory workspace observation",
-                        advice.candidate_index == 0
+                        advice.candidate_index is not None
                         and len(self.tools.replies) == 1
                         and advice.secondary_assessment["task_pill"]
                         in ("on_plate", "uncertain"),
                     )
-                    self.tools.stopped = False
+            self.pair_selected = len(candidates) == 2
             plane = self.maps.wrist_at_align_center
             posture, roll = self.station.choose(
                 observed, mapped=plane is not None, servo=self.camera.survey
@@ -962,6 +992,16 @@ class BenchPlacement(DecisionLoop):
                     "Wrist plane matches its calibrated pose", offset == (0.0, 0.0)
                 )
                 offset = plane.offset(observed.center_px, posture.centered.center_px)
+            elif self.pair_selected and self.camera.survey:
+                # Center the selected capsule before opening. Never let a
+                # neighbor nearer the image center become the servo target.
+                change = pill_shift(
+                    self.ctrl.goals,
+                    self.ctrl.feedback.measured_joints,
+                    posture.centered,
+                    observed,
+                )
+                offset = tuple(a + b for a, b in zip(offset, change, strict=True))
             if self.camera.survey:
                 # A parallel jaw grasp is unchanged by a half turn. Prefer
                 # a nearby wrist posture with some travel back toward neutral.
@@ -982,12 +1022,53 @@ class BenchPlacement(DecisionLoop):
                 translation_m=offset,
                 calibration="measured_plane" if plane else "demonstrated_image",
             )
+            if self.grasp_only:
+                self.tools.stopped = False
             return posture, roll, offset
         raise Unobserved("No verified pickup orientation")
 
-    def aligned(self, frame, reference, *, tolerance=9):
+    def approach_view(self, frame, reference, *, closing=False):
         pill, plate = self.inspect(frame)
         self.require("Support visible below the pill", plate.selected is not None)
+        if self.pair_selected or pill.selected is None:
+            if closing:
+                # At contact the fingers hide the lower plate edge. Both
+                # recorded grasps project past it. Require overlap plus
+                # the calibrated pinch match in each pre-close view.
+                left, top, right, bottom = plate.selected.bbox
+                on_support = tuple(
+                    c
+                    for c in pill.candidates
+                    if c.bbox[0] < right
+                    and c.bbox[2] > left
+                    and c.bbox[1] < bottom
+                    and c.bbox[3] > top
+                )
+                candidates = pickup_choices(replace(pill, candidates=on_support))
+            else:
+                candidates = pickup_choices(plate_pills(pill, plate))
+            matches = [
+                item
+                for item in candidates
+                if reference.matches(
+                    Mark.measure(item),
+                    tolerance_px=reference.length_px * 0.35,
+                    angle_deg=20,
+                )
+            ]
+            self.require(
+                "Only the selected capsule is at the expected pinch location",
+                len(matches) == 1 and (self.pair_selected or len(candidates) == 1),
+            )
+            pill = replace(pill, status="observed", selected=matches[0], reasons=())
+        self.require(
+            "No cable or adjacent capsule in the finger paths",
+            clear_pinch(wrist(frame), pill.selected, pill.candidates),
+        )
+        return pill, plate
+
+    def aligned(self, frame, reference, *, tolerance=9):
+        pill, plate = self.approach_view(frame, reference, closing=True)
         mark = Mark.measure(pill.selected)
         self.require(
             "Pill position and orientation match this stage",
@@ -1004,9 +1085,8 @@ class BenchPlacement(DecisionLoop):
             return delta, roll
         previous = math.inf
         for index in range(3):
-            pill, plate = self.inspect(frame)
+            pill, _ = self.approach_view(frame, reference)
             observed = Mark.measure(pill.selected)
-            self.require("Purple support remains visible", plate.selected is not None)
             x, y = np.subtract(observed.center_px, reference.center_px)
             angle = math.remainder(reference.axis_deg - observed.axis_deg, 180)
             matches = reference.matches(observed, tolerance_px=6, angle_deg=10)
@@ -1165,7 +1245,9 @@ class BenchPlacement(DecisionLoop):
         self.closing_reference = posture.closing
         closed = await self.step("close", s.close.action())
         self.closed_z = self.ctrl.tool[2]
-        self.closed, self.closed_plate = self.inspect(closed)
+        if self.pair_selected:
+            self.jaw_roi = grip_region(posture.held)
+        self.closed, self.closed_plate = self.inspect(closed, held=self.pair_selected)
         self.require(
             "Pill visible in the closed fingers",
             self.closed.selected is not None
