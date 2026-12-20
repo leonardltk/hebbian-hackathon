@@ -26,7 +26,21 @@ uv run --locked python agent.py --simulate "Set the gripper opening to 0.5 once,
 
 Add `--camera sim_overview` or `--camera sim_wrist` to send that simulated view. With no camera selected the agent uses robot state. Task, observations and tool results go to OpenAI through the Responses API with stored conversation turns. RUA session recording is disabled. Each run is limited to six turns and 120 seconds. Check the printed tool results and final joint readings before repeating a task.
 
-## Run a camera-guided pick-and-drop
+## Start Pick and Drop on the physical arm
+
+On the configured bench Mac, check the arm, workspace and support for an upright return before you start.
+Follow the [bench instructions](throw_lab/placement/README.md#start-continuous-operation).
+After the checks, run this command from the hackathon checkout to start without prompts.
+
+```sh
+./app start --supervised
+```
+
+For guided startup, run `./app start` or double-click **Pick and Drop.command**.
+Run `./app start --check` to check local files and dependencies offline.
+Run `./app --help` to see the available modes.
+
+## Simulate a camera-guided pick-and-drop
 
 The [stationary placement application](throw_lab/placement/README.md) runs without an open chat.
 It starts a private RUA server, locates a free pill on a plate in MuJoCo camera images, and verifies the drop in a cup.

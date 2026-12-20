@@ -32,7 +32,7 @@ swiftc -module-cache-path "$PWD/.local/swift-module-cache" -O \
 
 1. Confirm exclusive control, empty jaws, physical support and clear reset, pickup, carry and return paths.
    Remain at the local stop throughout continuous operation.
-2. Open `Pick and Drop.command` in the project root.
+2. For guided startup, run `./app start` or open `Pick and Drop.command` in the project root.
    Check the robot label, arm and adapter in Terminal.
 3. Check the camera names and the full workspace image from the read-only preflight.
    Check that the actual workspace and the reference image show clear paths.
@@ -40,6 +40,13 @@ swiftc -module-cache-path "$PWD/.local/swift-module-cache" -O \
 4. If the app prompts for `UPRIGHT`, check that the raised return path is clear and the arm has support when power turns off there.
    Enter `UPRIGHT` and press Return only if both conditions hold.
    Press Return without typing to leave motion locked.
+
+To start without prompts, first check all conditions in step 1, including support when power turns off at the upright pose.
+Run `./app start --supervised` in an interactive terminal to indicate that you completed those checks.
+This option replaces the `START` and `UPRIGHT` prompts for this run.
+The default driver uses the first registered workspace view as its reference without pausing for image review.
+The arm can move as soon as the app completes its checks.
+If a cycle requires operator review, the command exits without restarting.
 
 The upright reset uses the five measured joint angles from the selected reference.
 The reference tool height is about 527 mm in the arm base frame.

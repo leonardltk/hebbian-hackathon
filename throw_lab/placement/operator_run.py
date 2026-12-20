@@ -8,6 +8,7 @@ import os
 import shutil
 import sys
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from uuid import uuid4
 
@@ -25,10 +26,13 @@ RUNS = ROOT / "artifacts/trials/placement-01/standalone"
 CONFIG = ROOT / ".local/placement-bench.json"
 
 
-async def confirm_workspace(file):
+async def confirm_workspace(file, *, confirmed_at_launch=False):
     """Authorize one reference for this supervised application run."""
     if not sys.stdin.isatty():
         return False
+    if confirmed_at_launch:
+        print("  Using the first registered workspace view for this run.", file)
+        return True
     print("\n  Check the full camera view and the actual workspace.")
     print("  Reference image", file)
     print("  Keep the reset, survey, pickup, carry and return paths clear.")
@@ -41,13 +45,16 @@ async def confirm_workspace(file):
     return await read_confirmation("START")
 
 
-async def confirm_raised(tool_m):
+async def confirm_raised(tool_m, *, confirmed_at_launch=False):
     """Obtain bench clearance without blocking the camera or the RUA event reader."""
     print(
         "\n  RUA's normal return will be UPRIGHT at about",
         round(tool_m[2] * 1000),
         "mm.",
     )
+    if confirmed_at_launch:
+        print("  You confirmed support at power-off with --supervised.")
+        return True
     print("  Power will switch off there. Confirm support for that pose and clearance")
     print(
         "  for the full return. This applies to subsequent cycles at the same return."
@@ -212,7 +219,15 @@ def verified_return(result, *, grasp_only):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument(
+        "--supervised",
+        action="store_true",
+        help=(
+            "Confirm exclusive control, empty jaws, clear paths, supervision at the "
+            "stop and support at power-off, including upright. Start without prompts."
+        ),
+    )
     parser.add_argument(
         "--driver", choices=("astra", "astra-grasp"), default="astra-grasp"
     )
@@ -230,10 +245,13 @@ def main(argv=None):
             raise SystemExit(
                 "Pick and Drop is already open. Use the existing Terminal window."
             ) from None
-        return run_station(grasp_only=args.driver == "astra-grasp")
+        return run_station(
+            grasp_only=args.driver == "astra-grasp",
+            confirmed_at_launch=args.supervised,
+        )
 
 
-def run_station(*, grasp_only=True):
+def run_station(*, grasp_only=True, confirmed_at_launch=False):
     config = json.loads(CONFIG.read_text())
     station_dir = RUNS / config["station"]
     station = Station.load(station_dir / "station.json")
@@ -257,63 +275,39 @@ def run_station(*, grasp_only=True):
     ).get("OPENAI_API_KEY")
     if not key:
         raise SystemExit("Missing OpenAI API key. No connection made.")
-    mode = "CONTINUOUS SUPERVISED MODE"
-    print(f"\n  PICK AND DROP    /    {mode}\n")
-    print(
-        " ",
-        config["label"],
-        " · ",
-        station.identity.arm,
-        " · ",
-        station.identity.serial,
-    )
-    print(
-        " RUA Cloud ",
-        config.get("workspace_camera") or "auto workspace",
-        " + ",
-        station.identity.wrist,
-        " · ",
-        BENCH_MODEL,
-    )
-    print(
-        "\n  Place the brown pill on the purple plate. The burgundy cup can contain pills."
-    )
-    print(
-        "  RUA reports arm state and executes motion. Astra reviews fresh cloud work-area"
-    )
-    print("  images and wrist views. The app records each cycle separately.")
-    if grasp_only:
-        print("  One Astra grasp decision. Local checks control the rest of the cycle.")
-        print("  The app watches locally without model calls. After a verified drop")
-        print("  and normal return, it waits for the next eligible pill.")
+    arm = station.identity
+    camera = config.get("workspace_camera") or "auto workspace"
+    review = "one grasp review" if grasp_only else "review at each stage"
+    print("\n  PICK AND DROP  /  Continuous supervised operation\n")
+    print(f"  Robot     {config['label']}  ·  {arm.arm}  ·  {arm.serial}")
+    print(f"  Cameras   RUA Cloud  ·  {camera} + {arm.wrist}")
+    print(f"  Astra     {BENCH_MODEL}  ·  {review} per attempt")
+    print("\n  Place one brown pill on the purple plate. The cup can contain pills.")
+    print("  The app sends camera views to Astra and records each cycle.")
+    print("  After a verified drop and return, the next pill starts another cycle.")
+    print("  Stay at the local stop. The app can wait indefinitely for feedback.")
+    print("  Ctrl-C exits the app. An accepted RUA job can continue.")
+    print("  Check the job and power state in RUA before approaching the arm.")
+    if confirmed_at_launch:
+        print("\n  Bench checks confirmed with --supervised for this run.")
     else:
-        print(
-            "  After a verified drop and normal return, the app starts the next cycle"
+        print("\n  Check exclusive control, empty jaws, support and clear paths for")
+        print("  reset, survey, descent, pickup, carry and return.")
+        if grasp_only:
+            print("  Opening the read-only preview for startup authorization.")
+        elif (
+            input("\n  Type START to begin, or press Return to cancel  › ").strip()
+            != "START"
+        ):
+            print("Canceled before connection.")
+            return 0
+    workspace = (
+        WorkspaceReference(
+            partial(confirm_workspace, confirmed_at_launch=confirmed_at_launch)
         )
-        print("  automatically when Astra sees a pill on the plate. Stay at the stop.")
-    print(
-        "  Press Control-C to exit. The app can wait indefinitely for fresh feedback."
+        if grasp_only
+        else None
     )
-    print("  Keep the area clear and stay at the local stop. Closing this window does")
-    print(
-        "  not cancel a RUA job. Check the final RUA power status before approaching."
-    )
-    print(
-        "\n  Confirm exclusive control, supervision, empty jaws, support and clearance"
-    )
-    print("  for the upright reset, descent, pickup, carry and RUA's normal return.")
-    print("  If RUA reports an upright return, the app will ask about support first.")
-    workspace = WorkspaceReference(confirm_workspace) if grasp_only else None
-    if grasp_only:
-        print("  Opening the read-only preview for startup authorization.")
-    elif (
-        input(
-            "\n  Type START for continuous operation, or press Return to cancel  › "
-        ).strip()
-        != "START"
-    ):
-        print("Canceled before connection.")
-        return 0
     previous_return = None
     while True:
         output = RUNS / (
@@ -340,7 +334,9 @@ def run_station(*, grasp_only=True):
                 watch_plate=True,
                 previous_return=previous_return,
                 upright_reference=RUNS / config["upright_reference"],
-                confirm_raised=confirm_raised,
+                confirm_raised=partial(
+                    confirm_raised, confirmed_at_launch=confirmed_at_launch
+                ),
                 workspace=workspace,
             )
         )
@@ -378,7 +374,7 @@ def run_station(*, grasp_only=True):
             continue
         # Never turn an unresolved cycle into an automatic second attempt.
         print("\n  Motion locked. Review the last job and the arm in RUA.")
-        if grasp_only:
+        if grasp_only or confirmed_at_launch:
             return 1
         print("  After resolving the issue, confirm exclusive control, a clear path,")
         print("  empty jaws and supervision at the stop before a new run.")
